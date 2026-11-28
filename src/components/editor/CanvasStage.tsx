@@ -2534,6 +2534,12 @@ export function CanvasStage() {
       state.setSelection([existing.id]);
       return;
     }
+    // 键身不是可添加位置：与悬停高亮使用同一命中口径，避免标签压在化学键上。
+    if (findBondAt(state.doc, point, 9 / zoom)) {
+      const kind = state.chem.atomCategory === 'group' ? '官能团' : '元素';
+      state.notify(`不能在化学键上添加${kind}，请点击原子、键端点或空白处`, 'warn');
+      return;
+    }
     const atom = makeChemAtom(
       layer.id,
       target,

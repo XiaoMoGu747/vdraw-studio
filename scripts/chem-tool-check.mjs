@@ -1,5 +1,5 @@
 /**
- * 交互式化学工具验证：91px 键长下插入苯环、点击键身并环、点击顶点挂环。
+ * 交互式化学工具验证：91px 键长下插入苯环、点击键身并环、点击顶点挂环，并校验元素/官能团点键身会被拦截。
  * 用法：node scripts/chem-tool-check.mjs
  */
 import path from 'node:path';
@@ -120,13 +120,17 @@ async function waitForApp() {
   throw new Error('应用未就绪');
 }
 
-/** 页面坐标 → 客户端坐标（用场景组真实屏幕矩阵）。 */
+/** 页面坐标 → 客户端坐标（用 canvas-page 的实际屏幕矩形）。 */
 async function toClient(pagePoint) {
   return evaluate(`(() => {
-    const g = document.querySelector('[data-testid="canvas-hit"] svg > g');
-    if (!g) return null;
-    const p = new DOMPoint(${pagePoint.x}, ${pagePoint.y}).matrixTransform(g.getScreenCTM());
-    return { x: p.x, y: p.y };
+    const page = document.querySelector('[data-testid="canvas-page"]');
+    if (!page) return null;
+    const rect = page.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: rect.left + (${pagePoint.x} / Number(page.dataset.pageWidth)) * rect.width,
+      y: rect.top + (${pagePoint.y} / Number(page.dataset.pageHeight)) * rect.height
+    };
   })()`);
 }
 
@@ -164,11 +168,15 @@ try {
   await waitForApp();
 
   await evaluate(`(async () => {
+    const storeUrl = performance.getEntriesByType('resource')
+      .map((entry) => entry.name)
+      .find((name) => name.includes('/src/store/useAppStore.ts'))
+      ?? '/src/store/useAppStore.ts';
     window.__chemTool = {
-      store: (await import('/src/store/useAppStore.ts')).useAppStore,
+      store: (await import(/* @vite-ignore */ storeUrl)).useAppStore,
       createDocument: (await import('/src/core/document.ts')).createDocument
     };
-    return true;
+    return { storeUrl };
   })()`);
   log('modules loaded');
 
@@ -240,6 +248,52 @@ try {
   })()`);
   log('after fuse', JSON.stringify(summary.afterFuse));
   await shot('chem-tool-2-fused.png');
+
+  // 元素/官能团工具点键身：应提示并阻止添加，避免标签与键重叠。
+  const bondMid = await evaluate(`(() => {
+    const { store } = window.__chemTool;
+    const all = store.getState().doc.layers.flatMap((layer) => layer.objects);
+    const bonds = all.filter((object) => object.type === 'bond');
+    const endpoints = bonds.flatMap((bond) => [bond.start, bond.end]);
+    const candidates = bonds.map((bond) => {
+      const point = { x: (bond.start.x + bond.end.x) / 2, y: (bond.start.y + bond.end.y) / 2 };
+      const gap = endpoints.length
+        ? Math.min(...endpoints.map((endpoint) => Math.hypot(point.x - endpoint.x, point.y - endpoint.y)))
+        : 0;
+      return { ...point, gap };
+    });
+    return { best: candidates.sort((a, b) => b.gap - a.gap)[0] ?? null, endpoints: endpoints.length, bonds: bonds.length };
+  })()`);
+  if (!bondMid?.best || bondMid.best.gap < 20) {
+    throw new Error(`找不到可用于键身点击验证的键：${JSON.stringify(bondMid)}`);
+  }
+  log('bond body click at', bondMid.best, 'endpoints', bondMid.endpoints, 'bonds', bondMid.bonds);
+
+  summary.bondBodyGuard = [];
+  for (const category of ['element', 'group']) {
+    const preset = category === 'group' ? 'OH' : 'C';
+    await evaluate(`(() => {
+      const { store } = window.__chemTool;
+      const state = store.getState();
+      state.setChem({ atomPresetId: ${JSON.stringify(preset)}, element: ${JSON.stringify(preset === 'group' ? 'O' : 'C')}, atomCategory: ${JSON.stringify(category)} });
+      state.setTool('atom');
+      return true;
+    })()`);
+    const before = await evaluate(`window.__chemTool.store.getState().doc.layers.flatMap((layer) => layer.objects).filter((object) => object.type === 'atom').length`);
+    await click(await toClient(bondMid.best));
+    const after = await evaluate(`(() => ({
+      count: window.__chemTool.store.getState().doc.layers.flatMap((layer) => layer.objects).filter((object) => object.type === 'atom').length,
+      toasts: [...document.querySelectorAll('[data-testid="toast"] .toast__message')].map((node) => node.textContent)
+    }))()`);
+    const kind = category === 'group' ? '官能团' : '元素';
+    const expected = `不能在化学键上添加${kind}`;
+    log('bond body guard', category, after);
+    if (after.count !== before) throw new Error(`${kind}工具点击键身仍添加了原子`);
+    if (!after.toasts.some((toast) => toast.includes(expected))) {
+      throw new Error(`${kind}工具点击键身没有给出提示：${expected}`);
+    }
+    summary.bondBodyGuard.push({ category, before, after: after.count, toast: expected });
+  }
 
   await evaluate(`(() => {
     window.__chemTool.store.getState().setTool('select');

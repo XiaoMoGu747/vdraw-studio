@@ -2367,7 +2367,7 @@ test('KingDraw 式标签锚点：左置官能团翻转且连接原子贴近键',
   assert.ok(layout.attach.x < 0, '连接原子 C 应在原子位置左侧靠近键');
 });
 
-test('成盐距离以酸性 O 字形中心为基准，而非键连接的 C', () => {
+test('COONa 成盐位置扣除 COO 内部 C→O 偏移', () => {
   const doc = createDocument('blank-landscape', '酸性 O 距离');
   const layer = doc.layers[0];
   const carboxyl = createAtomObject(layer.id, DEFAULT_STYLE, { x: 0, y: 0 }, {
@@ -2379,7 +2379,8 @@ test('成盐距离以酸性 O 字形中心为基准，而非键连接的 C', () 
   assert.ok(plan);
   if (!plan) return;
   assert.ok(plan.acidO.x > plan.attach.x, 'COOH 的酸性 O 应在连接 C 的右侧');
-  assert.equal(plan.cation.position.x, plan.acidO.x + 100);
+  assert.ok(plan.internalOffset > 0, 'COO⁻ 的 C→O 内部偏移应被记录');
+  assert.equal(plan.cation.position.x, plan.acidO.x + 100 - plan.internalOffset);
   assert.equal(plan.cation.position.y, plan.acidO.y);
 });
 
@@ -2396,7 +2397,7 @@ test('芳香环外接原子不应额外计入环 π 电子', () => {
   assert.equal(ringAtom.pi, 1);
 });
 
-test('同一成盐距离下 OH 与 COOH 的 O→Na 距离严格相等', () => {
+test('同一成盐距离下 COONa 与 ONa 的酸根锚点间距一致', () => {
   const doc = createDocument('blank-landscape', '距离一致');
   const layer = doc.layers[0];
   const oh = createAtomObject(layer.id, DEFAULT_STYLE, { x: 0, y: 0 }, {
@@ -2409,14 +2410,40 @@ test('同一成盐距离下 OH 与 COOH 的 O→Na 距离严格相等', () => {
     group: 'COOH',
     fontSize: 24
   });
-  const ohPlan = planAcidicSalt(oh, 'Na', { x: 0, y: 80 }, 80, 'right', 96);
-  const coohPlan = planAcidicSalt(cooh, 'Na', { x: 220, y: 0 }, 80, 'right', 96);
+  // 同样的横向键方向，排除端基垂直间隙对锚点间距的干扰。
+  const ohPlan = planAcidicSalt(oh, 'Na', { x: -40, y: 0 }, 80, 'right', 96);
+  const coohPlan = planAcidicSalt(cooh, 'Na', { x: 260, y: 0 }, 80, 'right', 96);
   assert.ok(ohPlan && coohPlan);
   if (!ohPlan || !coohPlan) return;
-  const distanceOf = (plan: { cation: { position: { x: number; y: number } }; acidO: { x: number; y: number } }) =>
-    Math.hypot(plan.cation.position.x - plan.acidO.x, plan.cation.position.y - plan.acidO.y);
-  assert.equal(distanceOf(ohPlan), 96);
-  assert.equal(distanceOf(coohPlan), 96);
+  const distanceFromAnchor = (
+    plan: typeof ohPlan,
+    atom: { position: { x: number; y: number } }
+  ) =>
+    Math.hypot(
+      plan.cation.position.x - atom.position.x,
+      plan.cation.position.y - atom.position.y
+    );
+  assert.equal(ohPlan.internalOffset, 0);
+  assert.ok(coohPlan.internalOffset > 0, 'COO⁻ 应记录 C→O 的内部字宽偏移');
+  assert.ok(
+    Math.abs(distanceFromAnchor(ohPlan, oh) - distanceFromAnchor(coohPlan, cooh)) < 0.001,
+    '扣掉 COO⁻ 内部偏移后，COONa 与 ONa 的酸根锚点间距应一致'
+  );
   assert.equal(ohPlan.cation.position.y, ohPlan.acidO.y);
   assert.equal(coohPlan.cation.position.y, coohPlan.acidO.y);
+});
+
+test('成盐距离为 0 时 COONa 仍与酸性 O 重叠', () => {
+  const doc = createDocument('blank-landscape', '零距离重叠');
+  const layer = doc.layers[0];
+  const cooh = createAtomObject(layer.id, DEFAULT_STYLE, { x: 0, y: 0 }, {
+    ...emptyAtomLabel('C'),
+    group: 'COOH',
+    fontSize: 24
+  });
+  const plan = planAcidicSalt(cooh, 'Na', { x: -40, y: 0 }, 80, 'right', 0);
+  assert.ok(plan);
+  if (!plan) return;
+  assert.equal(plan.cation.position.x, plan.acidO.x);
+  assert.equal(plan.cation.position.y, plan.acidO.y);
 });

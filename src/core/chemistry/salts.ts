@@ -74,8 +74,10 @@ export interface AcidicSaltPlan {
   };
   /** 酸根中真正与金属相邻的连接原子位置。 */
   attach: Vec;
-  /** 羟基/羧基/磺酸基中带酸性 H 的 O 的字形中心（Na 距离以此为基准）。 */
+  /** 羟基/羧基/磺酸基中带酸性 H 的 O 的字形中心（落点与命中基准）。 */
   acidO: Vec;
+  /** 标签内部从连接原子到酸性 O 的偏移，已从成盐距离中扣除。 */
+  internalOffset: number;
 }
 
 /**
@@ -109,7 +111,8 @@ function acidOxygenCenter(
  * - OH/HO → O⁻；COOH → COO⁻；SO₃H → SO₃⁻；
  * - 金属沿键轴延长线，或垂直于键轴的侧向摆放；
  * - 左侧官能团自动把侧向金属放到左边，避免伸进苯环；
- * - distance 就是金属到连接原子的距离；0 表示完全重叠。
+ * - distance 是金属与酸根对象锚点的目标间距；0 表示与酸性 O 完全重叠；
+ * - COO⁻/SO₃⁻ 等标签内部 C/S→O 的字宽会从距离中扣除，避免 COONa 比 ONa 更远。
  */
 export function planAcidicSalt(
   atom: AtomObject,
@@ -146,8 +149,12 @@ export function planAcidicSalt(
         ? normalize(sub(acidO, neighbor))
         : { x: 0, y: -1 };
 
-  // distance 就是金属中心到酸性 O 字形中心的距离；0 表示完全重叠。
-  const resolved = distance;
+  // COO⁻/SO₃⁻ 的酸性 O 在标签内部，连接原子到 O 的字宽不能算进成盐距离。
+  // 扣掉这段内部偏移后，COONa 与 ONa 以酸根对象锚点衡量时近乎等距。
+  const internalOffset = Math.max(0, Math.hypot(acidO.x - attach.x, acidO.y - attach.y));
+  const minResolved = fontSize * 1.2;
+  const resolved =
+    distance <= minResolved ? distance : Math.max(minResolved, distance - internalOffset);
 
   return {
     acidLabel,
@@ -161,7 +168,8 @@ export function planAcidicSalt(
       fontSize
     },
     attach,
-    acidO
+    acidO,
+    internalOffset
   };
 }
 
