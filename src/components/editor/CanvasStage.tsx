@@ -82,6 +82,7 @@ import {
   STANDARD_BOND_LENGTH,
   type BondAnchor
 } from '../../core/chemistry/chain';
+import { selectConnectedObjectIds } from '../../core/chemistry/connectivity';
 import { eraseAlongPath, findErasableAt, type EraserTargets } from '../../core/eraser';
 import { validateStructure, type ChemIssue } from '../../core/chemistry/valence';
 import {
@@ -189,6 +190,27 @@ function currentEraseTargets(): EraserTargets {
 
 /** 单笔采样上限：超过后隔点压缩，避免极长笔迹把内存与落笔耗时无限拉高。 */
 const MAX_BRUSH_SAMPLES = 24000;
+
+/**
+ * Ctrl/Shift 加选连通体时按“整体”切换：
+ * 已全选则移除整个结构，否则把整个结构加入当前选区。
+ */
+function toggleConnectedSelection(ids: string[], additive: boolean): string[] {
+  const state = useAppStore.getState();
+  if (!additive) {
+    state.setSelection(ids);
+    return ids;
+  }
+  const current = new Set(state.selection);
+  const allSelected = ids.length > 0 && ids.every((id) => current.has(id));
+  for (const id of ids) {
+    if (allSelected) current.delete(id);
+    else current.add(id);
+  }
+  const next = [...current];
+  state.setSelection(next);
+  return next;
+}
 
 /**
  * 新建化学键：把设置里的键距写进对象，并记录继承自所在结构/锚点的缩放倍率。
@@ -3852,14 +3874,15 @@ export function CanvasStage() {
     if (activeTool === 'select' || (shapeToolActive && state.selection.length > 0)) {
       const hit = hitTestDocument(state.doc, point, 6 / state.viewport.zoom);
       if (hit) {
+        // 相连的化学键、原子、官能团视为一个整体；Ctrl/⌘ 与 Shift 都可加选/取消。
+        const connectedIds = selectConnectedObjectIds(state.doc, [hit.id]);
+        const additive = event.shiftKey || event.ctrlKey || event.metaKey;
         let ids = state.selection;
-        if (event.shiftKey) {
-          state.setSelection([hit.id], true);
-          ids = useAppStore.getState().selection;
+        if (additive) {
+          ids = toggleConnectedSelection(connectedIds, true);
           if (!ids.includes(hit.id)) return;
         } else if (!ids.includes(hit.id)) {
-          state.setSelection([hit.id]);
-          ids = [hit.id];
+          ids = toggleConnectedSelection(connectedIds, false);
         }
         const layer = getLayerOfObject(state.doc, hit.id);
         if (layer && layer.id !== state.doc.activeLayerId) state.setActiveLayer(layer.id);
@@ -3889,7 +3912,7 @@ export function CanvasStage() {
         // 选中图形时在空白处拖拽应直接开始新图形；仅单击空白则只取消选择。
         discardSeedClick = true;
         state.clearSelection();
-      } else if (!event.shiftKey) {
+      } else if (!event.shiftKey && !event.ctrlKey && !event.metaKey) {
         state.clearSelection();
         setMarquee({ start: point, end: point });
         beginDrag('marquee', point, local);
@@ -4994,24 +5017,24 @@ export function CanvasStage() {
     state.endTransaction();
   }
 
-  function finishMarquee(shift: boolean, endPoint: Vec) {
+  function finishMarquee(additive: boolean, endPoint: Vec) {
     const drag = dragRef.current;
     if (!drag) return;
     const state = useAppStore.getState();
     const rect = rectFromPoints(drag.startPage, endPoint);
     if (rect.width < 2 && rect.height < 2) {
-      if (!shift) state.clearSelection();
+      if (!additive) state.clearSelection();
       return;
     }
-    const ids: string[] = [];
+    const seeds: string[] = [];
     for (const layer of state.doc.layers) {
       if (!layer.visible || layer.locked) continue;
       for (const obj of layer.objects) {
         if (!obj.visible || obj.parentId) continue;
-        if (rectsIntersect(rect, getObjectBounds(obj, state.doc))) ids.push(obj.id);
+        if (rectsIntersect(rect, getObjectBounds(obj, state.doc))) seeds.push(obj.id);
       }
     }
-    state.setSelection(ids, shift);
+    toggleConnectedSelection(selectConnectedObjectIds(state.doc, seeds), additive);
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
@@ -5124,7 +5147,7 @@ export function CanvasStage() {
           });
         }
       } else if (drag.mode === 'marquee') {
-        finishMarquee(event.shiftKey, point);
+        finishMarquee(event.shiftKey || event.ctrlKey || event.metaKey, point);
       }
       dragRef.current = null;
     }

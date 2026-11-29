@@ -58,7 +58,7 @@ export const TEXT_TOOL: ToolDef = {
 };
 
 export const TOOLS: ToolDef[] = [
-  { id: 'select', label: '选择', shortcut: 'V', icon: 'select', hint: '点击选择，拖拽移动；Shift 多选，空白处框选；Alt 拖拽原位复制；缩放时 Shift 等比、Alt 从中心' },
+  { id: 'select', label: '选择', shortcut: 'V', icon: 'select', hint: '点击选择，拖拽移动；Ctrl/Shift 多选，空白处框选；Alt 拖拽原位复制；缩放时 Shift 等比、Alt 从中心' },
   { id: 'node', label: '节点', shortcut: 'A', icon: 'node', hint: '拖动节点/控制柄；Shift 多选；双击节点切换尖角/平滑、双击路径加点；Delete 删点' },
   { id: 'pen', label: '钢笔', shortcut: 'P', icon: 'pen', hint: '点击添加节点，拖拽生成曲线；点击首节点闭合，Enter 结束' },
   { id: 'brush', label: '画笔', shortcut: 'N', icon: 'brush', hint: '按住拖拽自由绘制；在左侧扩展栏切换硬笔、铅笔、硬圆或马克笔刷' },

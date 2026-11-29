@@ -281,20 +281,31 @@ function largestGapDirection(dirs: Vec[]): Vec {
 function preferredGapDirection(dirs: Vec[], preferred: Vec): Vec {
   const angles = dirs.map((dir) => Math.atan2(dir.y, dir.x)).sort((a, b) => a - b);
   const preferredAngle = Math.atan2(preferred.y, preferred.x);
+  const twoPi = Math.PI * 2;
   let bestScore = -Infinity;
   let bestAngle: number | null = null;
   for (let index = 0; index < angles.length; index += 1) {
     const current = angles[index];
-    const next = index + 1 < angles.length ? angles[index + 1] : angles[0] + Math.PI * 2;
+    const next = index + 1 < angles.length ? angles[index + 1] : angles[0] + twoPi;
     const gap = next - current;
     // 小于 90° 的缝隙通常是环内空间，不能因为指针在环内就生成穿环键。
     if (gap < Math.PI / 2) continue;
-    const candidate = current + gap / 2;
-    // 夹角中心与指针方向的余弦相似度；同时轻微偏好更大的空隙。
-    const score = Math.cos(candidate - preferredAngle) + gap * 0.05;
-    if (score > bestScore) {
-      bestScore = score;
-      bestAngle = candidate;
+    const candidates = [current + gap / 2];
+    // 指针在该扇区内、接近水平且离已有键足够远时，直接沿水平方向落键；
+    // 这样羰基碳上“向左 + 向上”之后向右画甲基会保持水平，而不是落到扇区中线。
+    let preferredInGap = preferredAngle;
+    while (preferredInGap < current) preferredInGap += twoPi;
+    while (preferredInGap >= next) preferredInGap -= twoPi;
+    const edgeDistance = Math.min(preferredInGap - current, next - preferredInGap);
+    const horizontalIntent = Math.abs(Math.sin(preferredAngle)) <= Math.sin(14 * DEG);
+    if (horizontalIntent && edgeDistance > 10 * DEG) candidates.push(preferredInGap);
+    for (const candidate of candidates) {
+      // 夹角中心/指针方向与指针的余弦相似度；同时轻微偏好更大的空隙。
+      const score = Math.cos(candidate - preferredAngle) + gap * 0.05;
+      if (score > bestScore) {
+        bestScore = score;
+        bestAngle = candidate;
+      }
     }
   }
   if (bestAngle === null) return largestGapDirection(dirs);
@@ -302,8 +313,9 @@ function preferredGapDirection(dirs: Vec[], preferred: Vec): Vec {
 }
 
 /**
- * 从一个末端原子继续延伸时选择 120° 的两侧之一：
- * 优先用户拖拽方向 → 与上一段交替的锯齿方向 → 默认向上。
+ * 从一个末端原子继续延伸时选择方向：
+ * 指针沿原键继续直行 → 180° 平角；否则沿用规范键角的两侧候选。
+ * 这样多段首尾相连的碳链可保持同一水平线，乙酸酐中心 O 之后不会歪斜。
  */
 function pickChainDirection(
   doc: VDrawDocument,
@@ -312,10 +324,15 @@ function pickChainDirection(
   preferred: Vec | null,
   angleDeg: number
 ): Vec {
+  const straight = { x: -back.x, y: -back.y };
   const candidates = [rotate(back, angleDeg * DEG), rotate(back, -angleDeg * DEG)];
 
   if (preferred) {
     const preferredDir = normalize(preferred);
+    // 与已有键反向且基本对齐指针，说明用户要的是“接着画直线”，允许平角。
+    if (preferredDir.x * straight.x + preferredDir.y * straight.y >= Math.cos(14 * DEG)) {
+      return straight;
+    }
     return candidates.reduce((best, candidate) =>
       candidate.x * preferredDir.x + candidate.y * preferredDir.y >
       best.x * preferredDir.x + best.y * preferredDir.y

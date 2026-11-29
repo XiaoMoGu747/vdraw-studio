@@ -1,5 +1,10 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { TEMPLATE_MAP } from '../../core/document';
+import {
+  buildChemistryComponents,
+  type ChemistryComponent,
+  type ChemistryTreeNode
+} from '../../core/chemistry/connectivity';
 import { getObject } from '../../core/scene';
 import type { Layer, LayerBlendMode, SceneObject } from '../../types/document';
 import type { IconName } from '../../types/ui';
@@ -141,9 +146,38 @@ export function LayersPanel({
           .map((object) => ({ object, layerName: layer.name }))
   );
   const objects = objectScope === 'current' ? currentObjects : allObjects.map((item) => item.object);
+  const renderEntries =
+    objectScope === 'current'
+      ? currentObjects
+          .filter((object) => !object.parentId)
+          .slice()
+          .reverse()
+          .map((object) => ({ object, layerName: activeLayer?.name }))
+      : allObjects;
   const folderChildren = activeLayer
     ? doc.layers.filter((layer) => layer.parentId === activeLayer.id).length
     : 0;
+
+  // 化学连通体是派生视图：不改写文档的 parentId，也能在列表里呈现包含关系。
+  const chemistryComponents = useMemo(() => buildChemistryComponents(doc), [doc]);
+  const componentByRoot = useMemo(
+    () => new Map(chemistryComponents.map((component) => [component.root.id, component])),
+    [chemistryComponents]
+  );
+
+  const toggleSelectionIds = (ids: string[], additive: boolean) => {
+    if (!additive) {
+      setSelection(ids);
+      return;
+    }
+    const current = new Set(selection);
+    const allSelected = ids.length > 0 && ids.every((id) => current.has(id));
+    for (const id of ids) {
+      if (allSelected) current.delete(id);
+      else current.add(id);
+    }
+    setSelection([...current]);
+  };
 
   const toggleObjectVisible = (objectId: string) => {
     const object = getObject(doc, objectId);
@@ -477,15 +511,27 @@ export function LayersPanel({
     moveObjectTo(drag.id, hit.id, hit.placement);
   };
 
-  const renderObject = (object: SceneObject, depth = 0, layerName?: string): ReactNode => {
-    const children =
-      object.type === 'group'
+  const renderObject = (
+    object: SceneObject,
+    depth = 0,
+    layerName?: string,
+    chem?: { component: ChemistryComponent; node: ChemistryTreeNode }
+  ): ReactNode => {
+    const childNodes = chem?.node.children ?? null;
+    const children: SceneObject[] = childNodes
+      ? childNodes.map((node) => node.object)
+      : object.type === 'group'
         ? object.childIds
             .map((id) => getObject(doc, id))
             .filter((child): child is SceneObject => Boolean(child))
         : [];
     const objectKey = `obj:${object.id}`;
     const expanded = !collapsed.includes(objectKey);
+    const componentSelected = chem
+      ? chem.component.ids.some((id) => selection.includes(id))
+      : false;
+    const active = chem && chem.node.selectable ? componentSelected : selection.includes(object.id);
+    const selectIds = chem && chem.node.selectable ? chem.component.ids : [object.id];
     return (
       <div key={object.id} className="object-branch">
         <div
@@ -493,8 +539,9 @@ export function LayersPanel({
           data-object-id={object.id}
           className={[
             'object-row',
-            selection.includes(object.id) ? 'is-active' : '',
+            active ? 'is-active' : '',
             object.parentId ? 'object-row--child' : '',
+            chem?.node.selectable ? 'object-row--chem-child' : '',
             objectDraggingId === object.id ? 'is-dragging' : '',
             objectDrop?.id === object.id ? `is-drop-${objectDrop.placement}` : ''
           ]
@@ -503,8 +550,12 @@ export function LayersPanel({
           style={{ paddingLeft: 6 + depth * 13 }}
           role="button"
           tabIndex={0}
-          aria-pressed={selection.includes(object.id)}
-          title={`${object.name}\n点击选择；Ctrl/⌘ 加选，Shift 连选；拖动调整层级；右键可复制或删除。`}
+          aria-pressed={active}
+          title={
+            chem?.node.selectable
+              ? `${object.name}\n属于同一化学连通体；点击会选中整个结构，Ctrl/⌘ 加选，Shift 连选。`
+              : `${object.name}\n点击选择；Ctrl/⌘ 加选，Shift 连选；拖动调整层级；右键可复制或删除。`
+          }
           onClick={(event) => {
             if (objectDragClickRef.current) {
               objectDragClickRef.current = false;
@@ -513,36 +564,43 @@ export function LayersPanel({
             setActiveLayer(object.layerId);
             // 选对象时清掉图层多选，避免之后拖图层时误带动上一组图层。
             setSelectedIds([]);
-            // 列表多选与画布一致：Ctrl/⌘ 切换单行，Shift 按可见顺序连选。
-            if (event.shiftKey && lastObjectClickRef.current) {
-              const order = objects.map((item) => item.id);
-              const from = order.indexOf(lastObjectClickRef.current);
-              const to = order.indexOf(object.id);
-              if (from >= 0 && to >= 0) {
-                const [start, end] = from < to ? [from, to] : [to, from];
-                setSelection(order.slice(start, end + 1));
-                lastObjectClickRef.current = object.id;
-                return;
+            if (!chem || !chem.node.selectable) {
+              // 列表多选与画布一致：Ctrl/⌘ 切换单行，Shift 按可见顺序连选。
+              if (event.shiftKey && lastObjectClickRef.current) {
+                const order = objects.map((item) => item.id);
+                const from = order.indexOf(lastObjectClickRef.current);
+                const to = order.indexOf(object.id);
+                if (from >= 0 && to >= 0) {
+                  const [start, end] = from < to ? [from, to] : [to, from];
+                  setSelection(order.slice(start, end + 1));
+                  lastObjectClickRef.current = object.id;
+                  return;
+                }
               }
+              setSelection([object.id], event.ctrlKey || event.metaKey);
+              lastObjectClickRef.current = object.id;
+              return;
             }
-            setSelection([object.id], event.ctrlKey || event.metaKey);
+            toggleSelectionIds(selectIds, event.ctrlKey || event.metaKey || event.shiftKey);
             lastObjectClickRef.current = object.id;
           }}
           onContextMenu={(event) => {
             event.preventDefault();
             event.stopPropagation();
             setActiveLayer(object.layerId);
-            setSelection([object.id]);
+            setSelection(selectIds);
             setObjectMenu({ id: object.id, x: event.clientX, y: event.clientY });
           }}
-          onPointerDown={(event) => startObjectDrag(event, object)}
+          onPointerDown={(event) => {
+            if (!chem || !chem.node.selectable) startObjectDrag(event, object);
+          }}
           onPointerMove={moveObjectDrag}
           onPointerUp={endObjectDrag}
           onPointerCancel={endObjectDrag}
           onKeyDown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               setActiveLayer(object.layerId);
-              setSelection([object.id]);
+              setSelection(selectIds);
             }
           }}
         >
@@ -594,8 +652,88 @@ export function LayersPanel({
             <Icon name={object.visible ? 'eye' : 'eyeOff'} size={13} />
           </span>
         </div>
-        {children.length > 0 && expanded
-          ? children.map((child) => renderObject(child, depth + 1))
+        {childNodes && expanded
+          ? childNodes.map((node) =>
+              renderObject(node.object, depth + 1, layerName, {
+                component: chem!.component,
+                node
+              })
+            )
+          : !childNodes && children.length > 0 && expanded
+            ? children.map((child) => renderObject(child, depth + 1))
+            : null}
+      </div>
+    );
+  };
+
+  const renderStructure = (
+    component: ChemistryComponent,
+    index: number,
+    layerName?: string
+  ): ReactNode => {
+    const key = `chem:${component.id}`;
+    const expanded = !collapsed.includes(key);
+    const active = component.ids.some((id) => selection.includes(id));
+    return (
+      <div key={key} className="object-branch" data-chem-component={component.id}>
+        <div
+          data-object-row
+          data-object-id={component.root.id}
+          data-testid={`structure-row-${component.id}`}
+          className={[
+            'object-row',
+            'object-row--structure',
+            active ? 'is-active' : '',
+            objectDrop?.id === component.root.id ? `is-drop-${objectDrop.placement}` : ''
+          ]
+            .filter(Boolean)
+            .join(' ')}
+          style={{ paddingLeft: 6 }}
+          role="button"
+          tabIndex={0}
+          aria-expanded={expanded}
+          aria-pressed={active}
+          title="化学结构\n首个键/编组包含后续连接的碳链、原子或官能团；点击选中整个结构。"
+          onClick={(event) => {
+            setActiveLayer(component.root.object.layerId);
+            setSelectedIds([]);
+            toggleSelectionIds(component.ids, event.ctrlKey || event.metaKey || event.shiftKey);
+            lastObjectClickRef.current = component.root.id;
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              setActiveLayer(component.root.object.layerId);
+              setSelection(component.ids);
+            }
+          }}
+          onPointerMove={moveObjectDrag}
+          onPointerUp={endObjectDrag}
+          onPointerCancel={endObjectDrag}
+        >
+          <button
+            type="button"
+            className={`object-row__chevron${expanded ? '' : ' is-collapsed'}`}
+            data-testid={`structure-toggle-${component.id}`}
+            title={expanded ? '折叠结构内容' : '展开结构内容'}
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleCollapsed(key);
+            }}
+          >
+            <Icon name="chevronDown" size={11} />
+          </button>
+          <span className="object-row__icon">
+            <Icon name="molecule" size={13} />
+          </span>
+          <span className="object-row__name">化学结构 {index + 1}</span>
+          <span className="object-row__layer">{component.ids.length} 个对象</span>
+          {layerName ? <span className="object-row__layer">{layerName}</span> : null}
+        </div>
+        {expanded
+          ? renderObject(component.root.object, 1, layerName, {
+              component,
+              node: component.root
+            })
           : null}
       </div>
     );
@@ -837,15 +975,15 @@ export function LayersPanel({
       ) : (
         <div
           className="object-list"
-          title="对象列表\n拖动对象可调整层级；列表越靠上覆盖越靠下。右键对象可复制或删除。"
+          title="对象列表\n相连的化学结构按包含关系展开；点击任意成员会选中整个连通体。拖动普通对象可调整层级。"
         >
-          {objectScope === 'current'
-            ? currentObjects
-                .filter((object) => !object.parentId)
-                .slice()
-                .reverse()
-                .map((object) => renderObject(object))
-            : allObjects.map(({ object, layerName }) => renderObject(object, 0, layerName))}
+          {renderEntries.map(({ object, layerName }, index) => {
+            const component = componentByRoot.get(object.id);
+            if (component && component.ids.length > 1) {
+              return renderStructure(component, index, layerName);
+            }
+            return renderObject(object, 0, layerName);
+          })}
         </div>
       )}
       </div>

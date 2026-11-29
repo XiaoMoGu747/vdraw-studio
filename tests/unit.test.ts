@@ -9,6 +9,10 @@ import {
   prevBondOrderType
 } from '../src/core/chemistry/chain';
 import { cleanupStructure } from '../src/core/chemistry/cleanup';
+import {
+  buildChemistryComponents,
+  selectConnectedObjectIds
+} from '../src/core/chemistry/connectivity';
 import { chemistryPreviewIds } from '../src/core/chemistry/preview';
 import { createDocument, DEFAULT_STYLE } from '../src/core/document';
 import { eraseMaskDef, strokeEraseMaskDef } from '../src/core/eraseMask';
@@ -1753,6 +1757,76 @@ test('拖拽成键：指针只决定规范键角侧别，落点不再随意摆�
     `上方分支方向应为 -70.5°，实际 ${down.angle}`
   );
   assert.ok(up.end.y > 200 && down.end.y < 200, '分支方向应贴合指针意图');
+
+  const straight = nextChainBond(doc, anchor, { x: 40, y: 0 }, 1, 40);
+  assert.ok(straight);
+  if (straight) {
+    assert.ok(Math.abs(straight.angle) < 0.01, `水平续接应保持 0°，实际 ${straight.angle}`);
+    assert.ok(Math.abs(straight.end.y - 200) < 0.01);
+    assert.ok(Math.abs(straight.end.x - 180) < 0.01);
+  }
+
+  // 乙酸酐右侧：羰基碳已有向左单键和向上双键，向右画甲基应水平落键。
+  const carbonyl = docOf([
+    createBondObject(layerId, DEFAULT_STYLE, { x: 100, y: 200 }, { x: 140, y: 200 }, 'single'),
+    createBondObject(layerId, DEFAULT_STYLE, { x: 140, y: 200 }, { x: 140, y: 160 }, 'double')
+  ]);
+  const carbonylAnchor = findBondAnchor(carbonyl, { x: 140, y: 200 }, 3);
+  assert.ok(carbonylAnchor);
+  if (carbonylAnchor) {
+    const methyl = nextChainBond(carbonyl, carbonylAnchor, { x: 40, y: 0 }, 1, 40);
+    assert.ok(methyl);
+    if (methyl) {
+      assert.ok(Math.abs(methyl.angle) < 0.01, `羰基右侧应水平，实际 ${methyl.angle}`);
+      assert.ok(Math.abs(methyl.end.y - 200) < 0.01);
+    }
+  }
+});
+
+test('化学连通体：点击任一成员选中整个结构，对象层级包含后续键与原子', () => {
+  const layerId = 'layer';
+  const first = createBondObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 100, y: 200 },
+    { x: 140, y: 200 },
+    'single'
+  );
+  const second = createBondObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 140, y: 200 },
+    { x: 180, y: 200 },
+    'single'
+  );
+  const oxygen = createAtomObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 140, y: 200 },
+    emptyAtomLabel('O')
+  );
+  const separate = createBondObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 400, y: 200 },
+    { x: 440, y: 200 },
+    'single'
+  );
+  const doc = docOf([first, second, oxygen, separate]);
+
+  const selected = selectConnectedObjectIds(doc, [second.id]);
+  assert.deepEqual([...selected].sort(), [first.id, oxygen.id, second.id].sort());
+
+  const components = buildChemistryComponents(doc);
+  assert.equal(components.length, 2);
+  const connected = components.find((component) => component.ids.includes(first.id));
+  assert.ok(connected);
+  if (connected) {
+    assert.equal(connected.root.id, first.id);
+    const childIds = connected.root.children.map((node) => node.id);
+    assert.ok(childIds.includes(second.id));
+    assert.ok(childIds.includes(oxygen.id));
+  }
 });
 
 test('结构整理：规范环/链保持不变，歪斜结构按标准键长与键角重排', () => {

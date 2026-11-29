@@ -791,6 +791,18 @@
   color: var(--text-3);
 }
 
+.object-row--structure {
+  color: var(--accent-2);
+}
+
+.object-row--structure .object-row__name {
+  font-weight: 600;
+}
+
+.object-row--chem-child {
+  color: var(--text-2);
+}
+
 .object-row__icon {
   display: flex;
   color: var(--text-3);
