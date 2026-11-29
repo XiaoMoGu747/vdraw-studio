@@ -1,6 +1,7 @@
 export type IconName =
   | 'logo'
   | 'select'
+  | 'marquee'
   | 'node'
   | 'pen'
   | 'curve'

@@ -306,6 +306,8 @@ export function ToolModeBar() {
   const eraserTargets = useAppStore((state) => state.eraserTargets);
   const setEraserTargets = useAppStore((state) => state.setEraserTargets);
   const toggleEraserTarget = useAppStore((state) => state.toggleEraserTarget);
+  const selectionCount = useAppStore((state) => state.selection.length);
+  const rotateSelectionBy = useAppStore((state) => state.rotateSelectionBy);
 
   const [editing, setEditing] = useState<Record<FeatureKey, boolean>>({
     symmetry: true,
@@ -318,6 +320,8 @@ export function ToolModeBar() {
   });
   const [openChemPanels, setOpenChemPanels] = useState<string[]>([]);
   const [guideMore, setGuideMore] = useState(false);
+  // 旋转角度：输入任意度数后回车/应用，以选区中心旋转。
+  const [rotateDraft, setRotateDraft] = useState('15');
   // 字体输入框用本地草稿：允许输入任意字体名，不必被固定选项限制。
   const [fontDraft, setFontDraft] = useState(textSettings.fontFamily);
 
@@ -329,6 +333,9 @@ export function ToolModeBar() {
   // 工具组刚展开时 activeTool 仍为选择工具，具体子工具尚未选中
   const chemVisible = toolPanel === 'chem' || isChem;
   const shapeVisible = toolPanel === 'shape' || isShape;
+  // 选择/选区工具下有选中对象：常驻一条旋转角度设置栏。
+  const showTransform =
+    (activeTool === 'select' || activeTool === 'region') && selectionCount > 0;
 
   useEffect(() => {
     // 每次点击工具都重新展开对应的横栏（包括此前用“完成”收起的情况）
@@ -402,7 +409,8 @@ export function ToolModeBar() {
     !isBucket &&
     !isText &&
     !isEraserLive &&
-    !selectedText
+    !selectedText &&
+    !showTransform
   ) {
     return null;
   }
@@ -723,6 +731,58 @@ export function ToolModeBar() {
   return (
     <>
       <div className="mode-docks" data-testid="mode-docks">
+        {showTransform ? (
+          <div
+            className="mode-dock"
+            data-testid="transform-dock"
+            onPointerDown={(event) => event.stopPropagation()}
+            onPointerUp={(event) => event.stopPropagation()}
+            onContextMenu={(event) => event.stopPropagation()}
+          >
+            <label className="mode-field mode-field--num" title="以选区中心旋转；拖动旋转手柄时会自动吸附 15° 网格">
+              <span>旋转</span>
+              <input
+                type="number"
+                step={15}
+                value={rotateDraft}
+                data-testid="rotate-angle-input"
+                onChange={(event) => setRotateDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter') return;
+                  event.preventDefault();
+                  const value = Number(rotateDraft);
+                  if (Number.isFinite(value) && value !== 0) rotateSelectionBy(value);
+                }}
+              />
+              <em>°</em>
+            </label>
+            <button
+              type="button"
+              className="mode-dock__item"
+              data-testid="rotate-apply"
+              title="按输入角度旋转选中对象"
+              onClick={() => {
+                const value = Number(rotateDraft);
+                if (Number.isFinite(value) && value !== 0) rotateSelectionBy(value);
+              }}
+            >
+              应用
+            </button>
+            <span className="mode-dock__divider" />
+            {[-15, 15, 30, 45, 90].map((step) => (
+              <button
+                key={step}
+                type="button"
+                className="mode-dock__item"
+                data-rotate-step={step}
+                title={`以选区中心旋转 ${step > 0 ? '+' : ''}${step}°`}
+                onClick={() => rotateSelectionBy(step)}
+              >
+                {step > 0 ? `+${step}°` : `${step}°`}
+              </button>
+            ))}
+          </div>
+        ) : null}
         {/* 化学：一级横栏分类 + 互斥的二级扩展 */}
         {showChem ? (
           <div className="chem-stack">

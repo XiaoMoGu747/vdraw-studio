@@ -228,7 +228,9 @@ export function SelectionOverlay({
             strokeWidth={unit}
             opacity={0.9}
           />
-          {activeTool === 'select' || (SHAPE_TOOL_IDS.includes(activeTool) && activeTool !== 'curve')
+          {activeTool === 'select' ||
+          activeTool === 'region' ||
+          (SHAPE_TOOL_IDS.includes(activeTool) && activeTool !== 'curve')
             ? (Object.keys(handlePositions(bounds, zoom)) as HandleId[]).map((id) => {
                 const point = handlePositions(bounds, zoom)[id];
                 if (id === 'rotate') {

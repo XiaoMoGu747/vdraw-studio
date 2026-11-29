@@ -516,3 +516,81 @@ html[data-theme='dark'] .canvas-viewport {
 .cursor-text {
   cursor: text;
 }
+
+/* ---- 选区工具：选框右上角的确认栏 ---- */
+.region-actions {
+  position: absolute;
+  z-index: var(--z-dropdown);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-md);
+  transform: translate(-100%, calc(-100% - 40px));
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.region-actions__label {
+  padding: 0 2px;
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+}
+
+.region-actions__angle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+}
+
+.region-actions__angle input {
+  width: 42px;
+  height: 20px;
+  padding: 0 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--neutral-0);
+  color: var(--text);
+  font-size: var(--fs-2xs);
+  text-align: right;
+}
+
+.region-actions__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+}
+
+.region-actions__btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.region-actions__btn--cancel:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.region-actions__btn--confirm {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.region-actions__btn--confirm:hover {
+  background: var(--accent);
+  color: var(--neutral-0);
+}

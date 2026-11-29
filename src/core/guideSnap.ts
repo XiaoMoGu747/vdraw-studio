@@ -26,3 +26,27 @@ export function equalGridOffsets(size: number, spacing: number, cap = 60): numbe
   }
   return offsets.sort((a, b) => a - b);
 }
+
+/**
+ * 旋转吸附步长：15° 网格覆盖 15 / 30 / 45 / 90 等常用角度。
+ * 角度按对象的绝对角度对齐；开启吸附时只在靠近网格时磁吸，按住 Shift 强制步进。
+ */
+export const ROTATE_SNAP_STEP = 15;
+/** 磁吸范围（度）：超过这个偏差就保留自由角度。 */
+export const ROTATE_SNAP_TOLERANCE = 4;
+
+export function snapRotationDelta(
+  baseRotation: number,
+  delta: number,
+  enabled: boolean,
+  shift: boolean
+): { delta: number; snapped: boolean } {
+  if (!enabled && !shift) return { delta, snapped: false };
+  const absolute = baseRotation + delta;
+  const target = Math.round(absolute / ROTATE_SNAP_STEP) * ROTATE_SNAP_STEP;
+  const diff = target - absolute;
+  if (shift || Math.abs(diff) <= ROTATE_SNAP_TOLERANCE) {
+    return { delta: delta + diff, snapped: true };
+  }
+  return { delta, snapped: false };
+}

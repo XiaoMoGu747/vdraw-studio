@@ -12,6 +12,7 @@ import {
   MAX_ZOOM,
   MIN_ZOOM,
   clamp,
+  pointInRect,
   rectFromPoints,
   toPagePoint
 } from '../../core/geometry';
@@ -99,7 +100,7 @@ import {
   translatePreviewTransform,
   rotatePreviewTransform
 } from '../../core/transformPreview';
-import { guideRayDirections } from '../../core/guideSnap';
+import { guideRayDirections, snapRotationDelta } from '../../core/guideSnap';
 import { parseTextScripts } from '../../core/textRuns';
 import { BrushInkLayer, type BrushInkHandle } from './BrushInkLayer';
 import { nibFromTilt, type NibShape } from '../../core/nib';
@@ -1221,6 +1222,17 @@ function shapeFromDrag(
   }
 }
 
+/** 两条区间是否有投影重叠（用于判断两个对象是否“贴边接触”）。 */
+function spansOverlap(a1: number, a2: number, b1: number, b2: number, margin = 0.5): boolean {
+  return Math.min(a2, b2) - Math.max(a1, b1) >= -margin;
+}
+
+/** 吸附候选线：contact 表示该方向的移动会与另一个对象产生贴边接触。 */
+interface SnapCandidate {
+  value: number;
+  contact: boolean;
+}
+
 function snapMove(
   doc: VDrawDocument,
   ids: string[],
@@ -1236,30 +1248,66 @@ function snapMove(
   const others = allObjects(doc)
     .filter((obj) => obj.type !== 'group' && !expanded.has(obj.id) && obj.visible)
     .map((obj) => getObjectBounds(obj, doc));
-  const xCandidates = [0, doc.page.width / 2, doc.page.width];
-  const yCandidates = [0, doc.page.height / 2, doc.page.height];
+  const movingRect = {
+    x: bounds.x + dx,
+    y: bounds.y + dy,
+    width: bounds.width,
+    height: bounds.height
+  };
+  const xCandidates: SnapCandidate[] = [
+    { value: 0, contact: false },
+    { value: doc.page.width / 2, contact: false },
+    { value: doc.page.width, contact: false }
+  ];
+  const yCandidates: SnapCandidate[] = [
+    { value: 0, contact: false },
+    { value: doc.page.height / 2, contact: false },
+    { value: doc.page.height, contact: false }
+  ];
   for (const rect of others) {
-    xCandidates.push(rect.x, rect.x + rect.width / 2, rect.x + rect.width);
-    yCandidates.push(rect.y, rect.y + rect.height / 2, rect.y + rect.height);
+    // 移动后与目标在垂直方向有重叠 → 左右边贴靠是“接触”；上下同理。
+    const verticalOverlap = spansOverlap(
+      movingRect.y,
+      movingRect.y + movingRect.height,
+      rect.y,
+      rect.y + rect.height
+    );
+    const horizontalOverlap = spansOverlap(
+      movingRect.x,
+      movingRect.x + movingRect.width,
+      rect.x,
+      rect.x + rect.width
+    );
+    for (const value of [rect.x, rect.x + rect.width / 2, rect.x + rect.width]) {
+      xCandidates.push({ value, contact: verticalOverlap });
+    }
+    for (const value of [rect.y, rect.y + rect.height / 2, rect.y + rect.height]) {
+      yCandidates.push({ value, contact: horizontalOverlap });
+    }
   }
   const movingX = [bounds.x + dx, bounds.x + bounds.width / 2 + dx, bounds.x + bounds.width + dx];
   const movingY = [bounds.y + dy, bounds.y + bounds.height / 2 + dy, bounds.y + bounds.height + dy];
   const tolerance = 7 / zoom;
-  let bestX: { diff: number; guide: number } | null = null;
-  let bestY: { diff: number; guide: number } | null = null;
+  let bestX: { diff: number; guide: number; score: number } | null = null;
+  let bestY: { diff: number; guide: number; score: number } | null = null;
   for (const moving of movingX) {
     for (const candidate of xCandidates) {
-      const diff = candidate - moving;
-      if (Math.abs(diff) <= tolerance && (!bestX || Math.abs(diff) < Math.abs(bestX.diff))) {
-        bestX = { diff, guide: candidate };
+      const diff = candidate.value - moving;
+      if (Math.abs(diff) > tolerance) continue;
+      // 贴边接触的候选给一点加权：同距离时优先对到“相邻对象的边”。
+      const score = Math.abs(diff) - (candidate.contact ? tolerance * 0.35 : 0);
+      if (!bestX || score < bestX.score) {
+        bestX = { diff, guide: candidate.value, score };
       }
     }
   }
   for (const moving of movingY) {
     for (const candidate of yCandidates) {
-      const diff = candidate - moving;
-      if (Math.abs(diff) <= tolerance && (!bestY || Math.abs(diff) < Math.abs(bestY.diff))) {
-        bestY = { diff, guide: candidate };
+      const diff = candidate.value - moving;
+      if (Math.abs(diff) > tolerance) continue;
+      const score = Math.abs(diff) - (candidate.contact ? tolerance * 0.35 : 0);
+      if (!bestY || score < bestY.score) {
+        bestY = { diff, guide: candidate.value, score };
       }
     }
   }
@@ -1301,16 +1349,46 @@ function snapResizePoint(
   if (!enabled || alt) return { point: gridSnapped, guides: { x: [], y: [] } };
 
   const expanded = new Set(expandSelection(doc, selectionIds));
-  const xCandidates = [0, doc.page.width / 2, doc.page.width];
-  const yCandidates = [0, doc.page.height / 2, doc.page.height];
+  const selectionRect = selectionBounds(doc, selectionIds);
+  const xCandidates: SnapCandidate[] = [
+    { value: 0, contact: false },
+    { value: doc.page.width / 2, contact: false },
+    { value: doc.page.width, contact: false }
+  ];
+  const yCandidates: SnapCandidate[] = [
+    { value: 0, contact: false },
+    { value: doc.page.height / 2, contact: false },
+    { value: doc.page.height, contact: false }
+  ];
   for (const object of allObjects(doc)) {
     if (object.type === 'group' || expanded.has(object.id) || !object.visible) continue;
     const rect = getObjectBounds(object, doc);
+    // 只在缩放方向产生接触：拉左右边时看纵向是否重叠，拉上下边时看横向是否重叠。
+    const verticalOverlap = selectionRect
+      ? spansOverlap(
+          selectionRect.y,
+          selectionRect.y + selectionRect.height,
+          rect.y,
+          rect.y + rect.height
+        )
+      : false;
+    const horizontalOverlap = selectionRect
+      ? spansOverlap(
+          selectionRect.x,
+          selectionRect.x + selectionRect.width,
+          rect.x,
+          rect.x + rect.width
+        )
+      : false;
     for (const value of [rect.x, rect.x + rect.width / 2, rect.x + rect.width]) {
-      if (value >= 0 && value <= doc.page.width) xCandidates.push(value);
+      if (value >= 0 && value <= doc.page.width) {
+        xCandidates.push({ value, contact: verticalOverlap });
+      }
     }
     for (const value of [rect.y, rect.y + rect.height / 2, rect.y + rect.height]) {
-      if (value >= 0 && value <= doc.page.height) yCandidates.push(value);
+      if (value >= 0 && value <= doc.page.height) {
+        yCandidates.push({ value, contact: horizontalOverlap });
+      }
     }
   }
 
@@ -1321,12 +1399,12 @@ function snapResizePoint(
   const hasX = handle.includes('w') || handle.includes('e');
   const hasY = handle.includes('n') || handle.includes('s');
   if (hasX) {
-    let best: { value: number; diff: number } | null = null;
+    let best: { value: number; diff: number; score: number } | null = null;
     for (const candidate of xCandidates) {
-      const diff = candidate - next.x;
-      if (Math.abs(diff) <= tolerance && (!best || Math.abs(diff) < Math.abs(best.diff))) {
-        best = { value: candidate, diff };
-      }
+      const diff = candidate.value - next.x;
+      if (Math.abs(diff) > tolerance) continue;
+      const score = Math.abs(diff) - (candidate.contact ? tolerance * 0.35 : 0);
+      if (!best || score < best.score) best = { value: candidate.value, diff, score };
     }
     if (best) {
       next.x += best.diff;
@@ -1334,12 +1412,12 @@ function snapResizePoint(
     }
   }
   if (hasY) {
-    let best: { value: number; diff: number } | null = null;
+    let best: { value: number; diff: number; score: number } | null = null;
     for (const candidate of yCandidates) {
-      const diff = candidate - next.y;
-      if (Math.abs(diff) <= tolerance && (!best || Math.abs(diff) < Math.abs(best.diff))) {
-        best = { value: candidate, diff };
-      }
+      const diff = candidate.value - next.y;
+      if (Math.abs(diff) > tolerance) continue;
+      const score = Math.abs(diff) - (candidate.contact ? tolerance * 0.35 : 0);
+      if (!best || score < best.score) best = { value: candidate.value, diff, score };
     }
     if (best) {
       next.y += best.diff;
@@ -1350,6 +1428,24 @@ function snapResizePoint(
   next.x = Math.min(doc.page.width, Math.max(0, next.x));
   next.y = Math.min(doc.page.height, Math.max(0, next.y));
   return { point: next, guides: { x: guidesX, y: guidesY } };
+}
+
+/** 两条键在锚点处的夹角（连接角，0–180°）。 */
+function connectionAngleAt(anchor: BondAnchor, end: Vec): number | null {
+  const bond = anchor.bonds[0];
+  if (!bond) return null;
+  const neighbor =
+    Math.hypot(bond.start.x - anchor.point.x, bond.start.y - anchor.point.y) <=
+    Math.hypot(bond.end.x - anchor.point.x, bond.end.y - anchor.point.y)
+      ? bond.end
+      : bond.start;
+  const a = { x: neighbor.x - anchor.point.x, y: neighbor.y - anchor.point.y };
+  const b = { x: end.x - anchor.point.x, y: end.y - anchor.point.y };
+  const lengthA = Math.hypot(a.x, a.y);
+  const lengthB = Math.hypot(b.x, b.y);
+  if (lengthA < 0.001 || lengthB < 0.001) return null;
+  const cosine = (a.x * b.x + a.y * b.y) / (lengthA * lengthB);
+  return (Math.acos(Math.min(1, Math.max(-1, cosine))) * 180) / Math.PI;
 }
 
 function atomLabelFromChem(chem: ReturnType<typeof useAppStore.getState>['chem']): AtomLabelData {
@@ -1394,6 +1490,8 @@ export function CanvasStage() {
   const eraserSize = useAppStore((state) => state.eraserSize);
   const bucketMode = useAppStore((state) => state.bucketMode);
   const cursor = useAppStore((state) => state.cursor);
+  const regionSession = useAppStore((state) => state.regionSession);
+  const dragPreview = useAppStore((state) => state.dragPreview);
 
   const setViewport = useAppStore((state) => state.setViewport);
   const setViewportSize = useAppStore((state) => state.setViewportSize);
@@ -1478,6 +1576,11 @@ export function CanvasStage() {
   useEffect(() => {
     if (!CHEM_HOVER_TOOLS.includes(activeTool) || !hoverHighlight) setBondHover(null);
   }, [activeTool, hoverHighlight]);
+
+  useEffect(() => {
+    setChainHint(null);
+    setRotateHint(null);
+  }, [activeTool]);
   const [marquee, setMarquee] = useState<{ start: Vec; end: Vec } | null>(null);
   const [snapHint, setSnapHint] = useState<{
     point: Vec;
@@ -1489,6 +1592,22 @@ export function CanvasStage() {
     y: number[];
     lines?: { x1: number; y1: number; x2: number; y2: number }[];
   }>({ x: [], y: [] });
+  /** 碳链连接角提示：悬停时显示虚线预演，拖动时显示真实落键角度。 */
+  const [chainHint, setChainHint] = useState<{
+    start: Vec;
+    end: Vec;
+    angle: number;
+    connection: number | null;
+    ghost: boolean;
+  } | null>(null);
+  /** 旋转拖动中的实时角度提示。 */
+  const [rotateHint, setRotateHint] = useState<{
+    point: Vec;
+    angle: number;
+    snapped: boolean;
+  } | null>(null);
+  /** 选区栏的旋转角度输入草稿。 */
+  const [regionAngle, setRegionAngle] = useState('15');
   const [penDraft, setPenDraft] = useState<PenDraft | null>(null);
   /** 节点工具内的节点选择（与对象选择分离，Shift 可多选）。 */
   const [nodeSelection, setNodeSelection] = useState<string[]>([]);
@@ -3074,11 +3193,14 @@ export function CanvasStage() {
       let delta = ((currentAngle - startAngle) * 180) / Math.PI;
       while (delta > 180) delta -= 360;
       while (delta < -180) delta += 360;
-      // 旋转默认自由；只有按住 Shift 才按 15° 步进（吸附开关只管移动/缩放）。
-      const shouldSnapAngle = shift;
-      if (shouldSnapAngle) {
-        delta = Math.round(delta / 15) * 15;
-        // 旋转吸附时显示参考线，并裁剪在画布边界内
+      // 旋转吸附：15° 网格（含 30 / 45 / 90），靠近时磁吸，Shift 强制步进。
+      const baseRotation = drag.frame.rotation ?? 0;
+      const snapped = snapRotationDelta(baseRotation, delta, state.snapEnabled, shift);
+      delta = snapped.delta;
+      const absolute = (((baseRotation + delta) % 360) + 360) % 360;
+      setRotateHint({ point, angle: absolute, snapped: snapped.snapped });
+      // 吸附到 15° 网格时显示参考射线；自由角度不画线，避免误导为已吸附。
+      if (snapped.snapped) {
         const angle = startAngle + (delta * Math.PI) / 180;
         const dx = Math.cos(angle);
         const dy = Math.sin(angle);
@@ -3308,7 +3430,15 @@ export function CanvasStage() {
             startScale
           )
         );
+        setChainHint({
+          start: drag.origin,
+          end,
+          angle: (Math.atan2(end.y - drag.origin.y, end.x - drag.origin.x) * 180) / Math.PI,
+          connection: startAnchor ? connectionAngleAt(startAnchor, end) : null,
+          ghost: false
+        });
       } else {
+        setChainHint(null);
         setPreview(
           createArrowObject(layer.id, CHEM_ARROW_STYLE, drag.origin, end, state.chem.arrowKind)
         );
@@ -3815,11 +3945,15 @@ export function CanvasStage() {
     const shapeToolActive = SHAPE_TOOL_IDS.includes(activeTool);
     let discardSeedClick = false;
     if (
-      (activeTool === 'select' || activeTool === 'bond' || activeTool === 'arrow' || shapeToolActive) &&
+      (activeTool === 'select' ||
+        activeTool === 'region' ||
+        activeTool === 'bond' ||
+        activeTool === 'arrow' ||
+        shapeToolActive) &&
       state.selection.length > 0
     ) {
       const frame = selectionFrame(state.doc, state.selection);
-      if (frame && (activeTool === 'select' || shapeToolActive)) {
+      if (frame && (activeTool === 'select' || activeTool === 'region' || shapeToolActive)) {
         const handle = handleAtPoint(point, frame, state.viewport.zoom);
         if (handle) {
           state.beginTransaction();
@@ -3869,6 +4003,34 @@ export function CanvasStage() {
           return;
         }
       }
+    }
+
+    if (activeTool === 'region') {
+      const frame =
+        state.selection.length > 0 ? selectionFrame(state.doc, state.selection) : null;
+      const inside = frame
+        ? pointInRect(
+            frame.rotation ? rotatePoint(point, frame.center, -frame.rotation) : point,
+            frame.bounds
+          )
+        : false;
+      // 会话内：在选区框里拖拽 = 整体移动；缩放/旋转由四个角与旋转手柄接管。
+      if (state.regionSession && frame && inside) {
+        state.beginTransaction();
+        beginDrag('move', point, local, {
+          selectionIds: state.selection,
+          bounds: frame.bounds
+        });
+        capture(event);
+        return;
+      }
+      // 新的框选：旧会话按确认处理，再清空旧选择开始拖框。
+      state.confirmRegionSession();
+      state.clearSelection();
+      setMarquee({ start: point, end: point });
+      beginDrag('marquee', point, local);
+      capture(event);
+      return;
     }
 
     if (activeTool === 'select' || (shapeToolActive && state.selection.length > 0)) {
@@ -4049,6 +4211,35 @@ export function CanvasStage() {
         }
       } else if (bondHover) {
         setBondHover(null);
+      }
+      // 化学键悬停：显示下一段键的虚线预演与连接角，点击前就能看到锯齿方向。
+      if (activeTool === 'bond') {
+        const anchor = findBondAnchor(state.doc, point, 11 / state.viewport.zoom);
+        if (anchor && maxNewBondOrderForAnchor(anchor) >= 1) {
+          const anchorScale = chemAnchorScale(anchor);
+          const geometry = nextChainBond(
+            state.doc,
+            anchor,
+            { x: point.x - anchor.point.x, y: point.y - anchor.point.y },
+            1,
+            state.chemBondLength * anchorScale
+          );
+          if (geometry) {
+            setChainHint({
+              start: geometry.start,
+              end: geometry.end,
+              angle: geometry.angle,
+              connection: connectionAngleAt(anchor, geometry.end),
+              ghost: true
+            });
+          } else {
+            setChainHint(null);
+          }
+        } else {
+          setChainHint(null);
+        }
+      } else if (chainHint) {
+        setChainHint(null);
       }
       // 油漆桶/橡皮的悬停预览：先看到会作用到哪个对象，再决定是否点击。
       if (activeTool === 'bucket') {
@@ -5034,7 +5225,22 @@ export function CanvasStage() {
         if (rectsIntersect(rect, getObjectBounds(obj, state.doc))) seeds.push(obj.id);
       }
     }
-    toggleConnectedSelection(selectConnectedObjectIds(state.doc, seeds), additive);
+    const ids = selectConnectedObjectIds(state.doc, seeds);
+    // 选区工具：框选结果整体进入会话，右上角 ✕ 可整体回滚，✓ 确认完成。
+    if (state.activeTool === 'region') {
+      if (ids.length === 0) {
+        state.clearSelection();
+        state.notify('框选区域内没有对象，请重新框选', 'info');
+        return;
+      }
+      state.beginRegionSession(ids);
+      state.notify(
+        `已框选 ${ids.length} 个对象：可缩放/旋转/复制，点 ✓ 确认或 ✕ 取消`,
+        'success'
+      );
+      return;
+    }
+    toggleConnectedSelection(ids, additive);
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
@@ -5157,6 +5363,8 @@ export function CanvasStage() {
     setPreview(null);
     setMarquee(null);
     setGuides({ x: [], y: [] });
+    setChainHint(null);
+    setRotateHint(null);
     try {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
@@ -5224,6 +5432,8 @@ export function CanvasStage() {
     setPreview(null);
     setMarquee(null);
     setGuides({ x: [], y: [] });
+    setChainHint(null);
+    setRotateHint(null);
     flushBrushFrame();
     brushSamplesRef.current = [];
     brushProjectionRef.current = null;
@@ -5575,6 +5785,24 @@ export function CanvasStage() {
         ? defaultStyle.stroke.paint.color
         : '#1b1b1b';
 
+  // 选区栏锚定在（可能旋转的）选框右上角；拖拽变换期间先隐藏，松手后回到新位置。
+  const regionFrame =
+    regionSession && selection.length > 0 ? selectionFrame(doc, selection) : null;
+  const regionCorner = (() => {
+    if (!regionFrame || dragPreview) return null;
+    const corner = {
+      x: regionFrame.bounds.x + regionFrame.bounds.width,
+      y: regionFrame.bounds.y
+    };
+    const rotated = regionFrame.rotation
+      ? rotatePoint(corner, regionFrame.center, regionFrame.rotation)
+      : corner;
+    return {
+      left: rotated.x * zoom + viewport.pan.x,
+      top: rotated.y * zoom + viewport.pan.y
+    };
+  })();
+
   return (
     <div
       className={`canvas-area${showRulers ? '' : ' canvas-area--no-rulers'}`}
@@ -5724,6 +5952,102 @@ export function CanvasStage() {
 
             <SceneRenderer doc={doc} viewRect={sceneViewRect} />
             {preview ? <SceneObjectView object={preview} doc={doc} /> : null}
+            {chainHint ? (
+              <g data-testid="chain-angle-hint" pointerEvents="none">
+                {chainHint.ghost ? (
+                  <>
+                    <line
+                      x1={chainHint.start.x}
+                      y1={chainHint.start.y}
+                      x2={chainHint.end.x}
+                      y2={chainHint.end.y}
+                      stroke="#3f6df0"
+                      strokeWidth={1.4 / zoom}
+                      strokeDasharray={`${6 / zoom} ${4 / zoom}`}
+                      opacity={0.72}
+                    />
+                    <circle
+                      cx={chainHint.end.x}
+                      cy={chainHint.end.y}
+                      r={3 / zoom}
+                      fill="#ffffff"
+                      stroke="#3f6df0"
+                      strokeWidth={1.4 / zoom}
+                    />
+                  </>
+                ) : null}
+                <g
+                  transform={`translate(${chainHint.end.x + 12 / zoom} ${
+                    chainHint.end.y - (chainHint.connection !== null ? 36 : 24) / zoom
+                  })`}
+                >
+                  <rect
+                    width={112 / zoom}
+                    height={(chainHint.connection !== null ? 30 : 18) / zoom}
+                    rx={4 / zoom}
+                    fill="rgba(37, 48, 68, 0.92)"
+                  />
+                  <text
+                    x={7 / zoom}
+                    y={12.5 / zoom}
+                    fontSize={10 / zoom}
+                    fill="#ffffff"
+                    fontFamily="Segoe UI, Microsoft YaHei, sans-serif"
+                  >
+                    {chainHint.connection !== null
+                      ? `连接角 ${Math.round(chainHint.connection)}°`
+                      : `键角 ${Math.round(chainHint.angle)}°`}
+                  </text>
+                  {chainHint.connection !== null ? (
+                    <text
+                      x={7 / zoom}
+                      y={24.5 / zoom}
+                      fontSize={9 / zoom}
+                      fill="rgba(255, 255, 255, 0.72)"
+                      fontFamily="Segoe UI, Microsoft YaHei, sans-serif"
+                    >
+                      方向 {Math.round(chainHint.angle)}°
+                    </text>
+                  ) : null}
+                </g>
+              </g>
+            ) : null}
+            {rotateHint ? (
+              <g data-testid="rotate-angle-hint" pointerEvents="none">
+                <g
+                  transform={`translate(${rotateHint.point.x + 16 / zoom} ${
+                    rotateHint.point.y + 12 / zoom
+                  })`}
+                >
+                  <rect
+                    width={128 / zoom}
+                    height={(rotateHint.snapped ? 30 : 18) / zoom}
+                    rx={4 / zoom}
+                    fill="rgba(37, 48, 68, 0.92)"
+                  />
+                  <text
+                    x={7 / zoom}
+                    y={12.5 / zoom}
+                    fontSize={10 / zoom}
+                    fill="#ffffff"
+                    fontFamily="Segoe UI, Microsoft YaHei, sans-serif"
+                  >
+                    旋转 {Math.round(rotateHint.angle)}°
+                  </text>
+                  {rotateHint.snapped ? (
+                    <text
+                      x={7 / zoom}
+                      y={24.5 / zoom}
+                      fontSize={9 / zoom}
+                      fill="rgba(255, 255, 255, 0.72)"
+                      fontFamily="Segoe UI, Microsoft YaHei, sans-serif"
+                    >
+                      已吸附 15° / 30° / 45°
+                    </text>
+                  ) : null}
+                </g>
+              </g>
+            ) : null}
             {textDraftObject ? (
               <g pointerEvents="none" data-testid="text-draft">
                 <SceneObjectView object={textDraftObject} doc={doc} />
@@ -6090,6 +6414,71 @@ export function CanvasStage() {
             ) : null}
           </g>
         </svg>
+        {regionSession && regionCorner ? (
+          <div
+            className="region-actions"
+            data-testid="region-actions"
+            style={{ left: regionCorner.left, top: regionCorner.top }}
+            onPointerDown={(event) => event.stopPropagation()}
+            onPointerUp={(event) => event.stopPropagation()}
+            onContextMenu={(event) => event.stopPropagation()}
+          >
+            <span className="region-actions__label">选区 {regionSession.ids.length}</span>
+            <label className="region-actions__angle" title="输入角度后回车：以选区中心旋转">
+              <span>旋转</span>
+              <input
+                type="number"
+                step={15}
+                value={regionAngle}
+                data-testid="region-angle"
+                onChange={(event) => setRegionAngle(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter') return;
+                  event.preventDefault();
+                  const value = Number(regionAngle);
+                  if (Number.isFinite(value) && value !== 0) {
+                    useAppStore.getState().rotateSelectionBy(value);
+                  }
+                }}
+              />
+              <span>°</span>
+            </label>
+            <button
+              type="button"
+              className="region-actions__btn"
+              title="复制选区"
+              aria-label="复制选区"
+              data-testid="region-copy"
+              onClick={() => {
+                const state = useAppStore.getState();
+                state.duplicateSelection();
+                state.syncRegionSessionSelection(useAppStore.getState().selection);
+              }}
+            >
+              <Icon name="copy" size={14} />
+            </button>
+            <button
+              type="button"
+              className="region-actions__btn region-actions__btn--cancel"
+              title="取消本次选区及操作"
+              aria-label="取消本次选区及操作"
+              data-testid="region-cancel"
+              onClick={() => useAppStore.getState().cancelRegionSession()}
+            >
+              <Icon name="close" size={14} />
+            </button>
+            <button
+              type="button"
+              className="region-actions__btn region-actions__btn--confirm"
+              title="确认完成"
+              aria-label="确认完成"
+              data-testid="region-confirm"
+              onClick={() => useAppStore.getState().confirmRegionSession()}
+            >
+              <Icon name="check" size={14} strokeWidth={2.4} />
+            </button>
+          </div>
+        ) : null}
         <BrushInkLayer ref={brushInkRef} pan={viewport.pan} zoom={zoom} />
 
         {exportPanelOpen && exportScope === 'region' ? (

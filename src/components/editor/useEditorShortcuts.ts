@@ -166,9 +166,13 @@ export function useEditorShortcuts(): void {
       }
 
       if (event.key === 'Escape') {
-        // Esc 的优先级：先收起工具面板（不退出工具）→ 再清空选择并回到选择工具。
+        // Esc 的优先级：先收起工具面板（不退出工具）→ 再取消待确认的选区 → 最后清空选择。
         if (useAppStore.getState().toolPanel) {
           useAppStore.getState().setToolPanel(null);
+          return;
+        }
+        if (useAppStore.getState().regionSession) {
+          useAppStore.getState().cancelRegionSession();
           return;
         }
         clearSelection();

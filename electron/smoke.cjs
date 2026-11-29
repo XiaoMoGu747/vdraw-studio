@@ -837,7 +837,7 @@ async function runSmokeFlow(win, smokeErrors) {
     })()`
   );
 
-  // 不按 Shift 旋转必须自由，不得出现 15° 吸附参考线。
+  // Shift 强制 15° 步进：必须出现吸附参考线（默认磁吸由单测覆盖）。
   const rotateFree = await readDom(
     win,
     `(async () => {
@@ -849,7 +849,8 @@ async function runSmokeFlow(win, smokeErrors) {
       const y = (hb.top + hb.bottom) / 2;
       const opts = (px, py, buttons) => ({
         bubbles: true, cancelable: true, clientX: px, clientY: py,
-        button: 0, buttons, pointerId: 16, pointerType: 'mouse', isPrimary: true
+        button: 0, buttons, pointerId: 16, pointerType: 'mouse', isPrimary: true,
+        shiftKey: true
       });
       hit.dispatchEvent(new PointerEvent('pointerdown', opts(x, y, 1)));
       hit.dispatchEvent(new PointerEvent('pointermove', opts(x + 70, y + 24, 1)));
@@ -7125,7 +7126,7 @@ async function runSmokeFlow(win, smokeErrors) {
     (startInfo.recentRows > 0 && recentAfterDelete !== startInfo.recentRows - 1) ||
     editorInfo.route !== 'editor' ||
     editorInfo.docTitle !== '冒烟画布' ||
-    editorInfo.toolButtons !== 15 ||
+    editorInfo.toolButtons !== 16 ||
     !canvasConfig.open ||
     !canvasConfig.fields ||
     canvasConfig.templates < 4 ||
@@ -7230,7 +7231,7 @@ async function runSmokeFlow(win, smokeErrors) {
     !rotateResult.transform ||
     !rotateResult.transform.includes('rotate(') ||
     !rotateFree.free ||
-    rotateFree.guideLines !== 0 ||
+    rotateFree.guideLines < 1 ||
     !rotateResult.overlayTransform ||
     !rotateResult.overlayTransform.includes('rotate(') ||
     !chemInfo.chemDock ||
@@ -7623,8 +7624,8 @@ async function runSmokeFlow(win, smokeErrors) {
     backgroundHidden.visible !== 'false' ||
     backgroundRestored.visible !== 'true' ||
     !railManager.open ||
-    railManager.rows !== 21 ||
-    railManager.residents !== 15 ||
+    railManager.rows !== 22 ||
+    railManager.residents !== 16 ||
     !railAdded ||
     railReordered !== 'guides' ||
     !railRemoved ||

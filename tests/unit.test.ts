@@ -37,6 +37,7 @@ import {
   makeNode
 } from '../src/core/factory';
 import { grainBudgetIds } from '../src/core/grainBudget';
+import { snapRotationDelta } from '../src/core/guideSnap';
 import { regionWidthForOutputWidth, safeRasterScale } from '../src/core/io/raster';
 import { exportMol, exportSmiles } from '../src/core/io/chemExport';
 import { chemBondShape } from '../src/core/chemistry/render';
@@ -2520,4 +2521,101 @@ test('成盐距离为 0 时 COONa 仍与酸性 O 重叠', () => {
   if (!plan) return;
   assert.equal(plan.cation.position.x, plan.acidO.x);
   assert.equal(plan.cation.position.y, plan.acidO.y);
+});
+
+test('碳链续接：斜向单键镜像翻转，整条链保持水平', () => {
+  const layerId = 'layer';
+  // 第一段从下往上 30°（屏幕坐标 y 向下，角度 -30°）。
+  const first = createBondObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 100, y: 220 },
+    { x: 134.641, y: 200 },
+    'single'
+  );
+  const doc = docOf([first]);
+  const anchor = findBondAnchor(doc, first.end, 1);
+  assert.ok(anchor);
+  if (!anchor) return;
+  // 指针仍指向右上：按旧逻辑会继续直行导致整条链倾斜；新逻辑应翻到右下。
+  const second = nextChainBond(doc, anchor, { x: 30, y: -10 }, 1, 40);
+  assert.ok(second);
+  if (!second) return;
+  assert.ok(Math.abs(second.end.y - 220) < 0.01, `第二段终点应与起点同高，实际 ${second.end.y}`);
+  assert.ok(Math.abs(second.angle - 30) < 0.5, `第二段方向应为 30°，实际 ${second.angle}`);
+  assert.ok(second.end.x > first.end.x, '第二段应继续向右延伸');
+
+  // 第三段再次镜像回上方，形成等高的水平锯齿。
+  const chained = docOf([
+    first,
+    createBondObject(layerId, DEFAULT_STYLE, second.start, second.end, 'single')
+  ]);
+  const nextAnchor = findBondAnchor(chained, second.end, 1);
+  assert.ok(nextAnchor);
+  if (!nextAnchor) return;
+  const third = nextChainBond(chained, nextAnchor, { x: 30, y: -10 }, 1, 40);
+  assert.ok(third);
+  if (!third) return;
+  assert.ok(Math.abs(third.end.y - 200) < 0.01, `第三段终点应回到起点高度，实际 ${third.end.y}`);
+  assert.ok(Math.abs(third.angle + 30) < 0.5, `第三段方向应为 -30°，实际 ${third.angle}`);
+});
+
+test('旋转吸附：15° 网格磁吸，覆盖 30 / 45 / 90', () => {
+  assert.deepEqual(snapRotationDelta(0, 30, true, false), { delta: 30, snapped: true });
+  assert.deepEqual(snapRotationDelta(0, 44, true, false), { delta: 45, snapped: true });
+  assert.deepEqual(snapRotationDelta(0, 88, true, false), { delta: 90, snapped: true });
+  // 偏差超过磁吸范围时保留自由角度。
+  assert.deepEqual(snapRotationDelta(0, 20, true, false), { delta: 20, snapped: false });
+  // Shift 强制按 15° 步进。
+  assert.deepEqual(snapRotationDelta(0, 20, true, true), { delta: 15, snapped: true });
+  // 以对象绝对角度对齐：已有 37° 的对象再加 8° 正好落在 45°。
+  assert.deepEqual(snapRotationDelta(37, 8, true, false), { delta: 8, snapped: true });
+  // 关闭吸附且不按 Shift：角度原样返回。
+  assert.deepEqual(snapRotationDelta(0, 28, false, false), { delta: 28, snapped: false });
+});
+
+test('选区会话：✕ 回滚框选后的缩放/旋转与历史，✓ 保留结果', () => {
+  const layerId = 'layer';
+  const rect = createRectObject(layerId, DEFAULT_STYLE, 100, 100, 80, 60);
+  const doc = docOf([rect]);
+  useAppStore.setState({
+    doc,
+    selection: [],
+    regionSession: null,
+    past: [],
+    future: [],
+    pendingSnapshot: null
+  });
+
+  useAppStore.getState().beginRegionSession([rect.id]);
+  assert.equal(useAppStore.getState().regionSession?.ids[0], rect.id);
+  assert.deepEqual(useAppStore.getState().selection, [rect.id]);
+
+  // 会话内旋转 30°：照常进历史，方便 ✕ 时整体截断。
+  useAppStore.getState().rotateSelectionBy(30);
+  assert.equal(useAppStore.getState().past.length, 1);
+  assert.notEqual(useAppStore.getState().doc, doc);
+
+  useAppStore.getState().cancelRegionSession();
+  assert.equal(useAppStore.getState().doc, doc, '✕ 应恢复到框选前的文档');
+  assert.equal(useAppStore.getState().past.length, 0, '✕ 应清掉会话内产生的撤销记录');
+  assert.deepEqual(useAppStore.getState().selection, []);
+  assert.equal(useAppStore.getState().regionSession, null);
+
+  // ✓ 只结束会话，保留变换结果。
+  useAppStore.getState().beginRegionSession([rect.id]);
+  useAppStore.getState().rotateSelectionBy(45);
+  const rotated = useAppStore.getState().doc;
+  useAppStore.getState().confirmRegionSession();
+  assert.equal(useAppStore.getState().doc, rotated);
+  assert.equal(useAppStore.getState().regionSession, null);
+
+  useAppStore.setState({
+    doc,
+    selection: [],
+    regionSession: null,
+    past: [],
+    future: [],
+    pendingSnapshot: null
+  });
 });

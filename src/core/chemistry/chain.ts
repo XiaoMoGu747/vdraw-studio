@@ -314,8 +314,11 @@ function preferredGapDirection(dirs: Vec[], preferred: Vec): Vec {
 
 /**
  * 从一个末端原子继续延伸时选择方向：
- * 指针沿原键继续直行 → 180° 平角；否则沿用规范键角的两侧候选。
- * 这样多段首尾相连的碳链可保持同一水平线，乙酸酐中心 O 之后不会歪斜。
+ * - 单键碳链：把上一段键沿水平轴镜像（从下往上画完，下一段就从上往下），
+ *   两段高度相同，整条链保持水平，不会越画越斜；
+ * - sp / 三键：保持 180° 直行；
+ * - 指针明显垂直于链轴时：仍按规范键角分支，保留画支链的能力。
+ * 这样多段首尾相连的碳链可保持同一水平线，乙酸酐中心 O 之后也不会歪斜。
  */
 function pickChainDirection(
   doc: VDrawDocument,
@@ -324,15 +327,44 @@ function pickChainDirection(
   preferred: Vec | null,
   angleDeg: number
 ): Vec {
-  const straight = { x: -back.x, y: -back.y };
+  const previous = anchor.bonds[0];
+  // 上一段键的行进方向（从邻接原子指向当前锚点）。
+  const incoming = { x: -back.x, y: -back.y };
+  const mirrored = { x: incoming.x, y: -incoming.y };
+  const reversedMirror = { x: -mirrored.x, y: -mirrored.y };
+  const straight = incoming;
   const candidates = [rotate(back, angleDeg * DEG), rotate(back, -angleDeg * DEG)];
+  const linear = anchor.hybridization === 'sp' || previous?.bondType === 'triple';
+  // 只有“斜着画”的上一段才做水平镜像：水平键继续水平会变成一条直线，
+  // 垂直键镜像会原路折返，这两种情况仍交给规范键角候选。
+  const mirroredChain =
+    Math.abs(incoming.y) > Math.sin(12 * DEG) && Math.abs(incoming.x) > Math.sin(12 * DEG);
 
-  if (preferred) {
+  if (previous && !linear && mirroredChain) {
+    if (preferred) {
+      const preferredDir = normalize(preferred);
+      const forward = preferredDir.x * incoming.x + preferredDir.y * incoming.y;
+      // 指针指向链的前进方向：继续向前，上下翻转形成水平锯齿。
+      if (forward >= 0.15) return mirrored;
+      // 指针指向回程：向链的另一侧回折，同样保持与上一段相同的高差。
+      if (forward <= -0.15) return reversedMirror;
+      // 指针几乎垂直于链轴：按规范键角分支，不强行拉回链上。
+    } else {
+      return mirrored;
+    }
+  } else if (previous && !linear && preferred) {
+    // 水平/垂直键的“接着画直线”：指针沿原键方向时保持平角。
     const preferredDir = normalize(preferred);
-    // 与已有键反向且基本对齐指针，说明用户要的是“接着画直线”，允许平角。
     if (preferredDir.x * straight.x + preferredDir.y * straight.y >= Math.cos(14 * DEG)) {
       return straight;
     }
+  }
+
+  if (linear) return straight;
+
+  // 非锯齿场景（水平/垂直键、指针垂直分支）：仍由指针在规范键角两侧里选。
+  if (preferred) {
+    const preferredDir = normalize(preferred);
     return candidates.reduce((best, candidate) =>
       candidate.x * preferredDir.x + candidate.y * preferredDir.y >
       best.x * preferredDir.x + best.y * preferredDir.y
@@ -344,12 +376,12 @@ function pickChainDirection(
   const neighborBond = anchor.bonds[0];
   if (neighborBond) {
     const neighbor = farEndpoint(neighborBond, anchor.point);
-    const previous = bondsTouching(doc, neighbor).filter((bond) => bond.id !== neighborBond.id);
-    if (previous.length === 1) {
-      const grand = farEndpoint(previous[0], neighbor);
-      const incoming = normalize(sub(neighbor, grand));
+    const grandBonds = bondsTouching(doc, neighbor).filter((bond) => bond.id !== neighborBond.id);
+    if (grandBonds.length === 1) {
+      const grand = farEndpoint(grandBonds[0], neighbor);
+      const incomingVec = normalize(sub(neighbor, grand));
       const toOrigin = normalize(sub(anchor.point, neighbor));
-      const previousTurn = cross(incoming, toOrigin);
+      const previousTurn = cross(incomingVec, toOrigin);
       if (Math.abs(previousTurn) > 0.08) {
         return candidates.reduce((best, candidate) =>
           Math.abs(cross(toOrigin, candidate) + previousTurn) <

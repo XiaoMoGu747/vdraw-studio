@@ -435,6 +435,20 @@ export interface DragPreview {
   doc?: VDrawDocument;
 }
 
+/**
+ * 选区工具的“会话”：框选完成后先记录文档快照。
+ * 会话内的缩放/旋转/复制都照常进历史；点 ✕ 时整体回滚到快照，
+ * 点 ✓ 才结束会话并保留结果。
+ */
+export interface RegionSession {
+  ids: string[];
+  startDoc: VDrawDocument;
+  /** 框选时的历史长度：取消时截断会话内新增的撤销记录。 */
+  pastCount: number;
+  /** 框选前的未保存状态：取消时原样恢复，避免空选区也把文档标脏。 */
+  wasDirty: boolean;
+}
+
 interface AppState {
   route: 'start' | 'editor';
   doc: VDrawDocument;
@@ -453,6 +467,8 @@ interface AppState {
   cursor: Vec | null;
   /** 拖拽期只改视觉 transform 的轻量状态；null 表示无预览。 */
   dragPreview: DragPreview | null;
+  /** 选区工具待确认的框选会话；null 表示没有待确认的选区。 */
+  regionSession: RegionSession | null;
   showGrid: boolean;
   showRulers: boolean;
   snapEnabled: boolean;
@@ -688,6 +704,14 @@ interface AppState {
   undo: () => void;
   redo: () => void;
   setSelection: (ids: string[], additive?: boolean) => void;
+  /** 框选完成：记录快照并进入待确认的选区会话。 */
+  beginRegionSession: (ids: string[]) => void;
+  /** 复制选区后同步会话目标，取消时仍回滚到框选前。 */
+  syncRegionSessionSelection: (ids: string[]) => void;
+  /** ✓ 确认：保留当前结果并结束会话。 */
+  confirmRegionSession: () => void;
+  /** ✕ 取消：回滚到框选前的文档并清空选择。 */
+  cancelRegionSession: () => void;
   copySelection: () => void;
   pasteClipboard: () => void;
   duplicateSelection: () => void;
@@ -825,10 +849,20 @@ function readPrefs(): Prefs {
       // 自定义笔刷是数组：旧偏好或损坏数据要回落到空列表。
       customBrushes: Array.isArray(parsed.customBrushes) ? parsed.customBrushes : [],
       // 工具栏顺序：至少保留一个可点击项，脏数据回落到默认顺序。
-      railOrder:
-        Array.isArray(parsed.railOrder) && parsed.railOrder.every((key) => typeof key === 'string') && parsed.railOrder.length > 0
-          ? [...new Set(parsed.railOrder)]
-          : DEFAULT_PREFS.railOrder,
+      // 新增工具默认补进常驻栏：老用户之前保存的顺序里没有它，也要能直接看到。
+      railOrder: (() => {
+        const stored =
+          Array.isArray(parsed.railOrder) &&
+          parsed.railOrder.every((key) => typeof key === 'string') &&
+          parsed.railOrder.length > 0
+            ? [...new Set(parsed.railOrder)]
+            : [...DEFAULT_PREFS.railOrder];
+        if (!stored.includes('region')) {
+          const selectIndex = stored.indexOf('select');
+          stored.splice(selectIndex >= 0 ? selectIndex + 1 : 0, 0, 'region');
+        }
+        return stored;
+      })(),
       polygonSides:
         typeof parsed.polygonSides === 'number' && Number.isFinite(parsed.polygonSides)
           ? Math.min(24, Math.max(3, Math.round(parsed.polygonSides)))
@@ -973,6 +1007,7 @@ export const useAppStore = create<AppState>((set, get) => {
     canvasLeftInset: 0,
     cursor: null,
     dragPreview: null,
+    regionSession: null,
     showGrid: prefs.showGrid,
     showRulers: prefs.showRulers,
     snapEnabled: prefs.snapEnabled,
@@ -1092,6 +1127,7 @@ export const useAppStore = create<AppState>((set, get) => {
         route: 'editor',
         doc,
         selection: [],
+        regionSession: null,
         activeTool: 'select',
         viewport: { zoom: 1, pan: { x: 0, y: 0 } },
         cursor: null,
@@ -1642,6 +1678,7 @@ export const useAppStore = create<AppState>((set, get) => {
         route: 'editor',
         doc,
         selection: [],
+        regionSession: null,
         activeTool: 'select',
         // 新文档从干净的工作环境开始，避免沿用上一篇文档的对称/透视设置。
         symmetry: 'none',
@@ -1681,6 +1718,7 @@ export const useAppStore = create<AppState>((set, get) => {
         route: 'editor',
         doc: { ...doc, filePath: path },
         selection: [],
+        regionSession: null,
         activeTool: 'select',
         // 先清空编辑器环境；文件里带 editor 时由 applyEditorSnapshot 覆盖。
         symmetry: 'none',
@@ -1710,6 +1748,7 @@ export const useAppStore = create<AppState>((set, get) => {
         cursor: null,
         dragPreview: null,
         selection: [],
+        regionSession: null,
         propertiesOpen: false,
         exportPanelOpen: false,
         // 已离开编辑文档；启动页不再持有未保存状态，关闭窗口时不会重复确认。
@@ -1736,6 +1775,8 @@ export const useAppStore = create<AppState>((set, get) => {
         toolEpoch: get().toolEpoch + 1,
         // 中途换工具不能残留上一条手势的视觉 transform。
         dragPreview: null,
+        // 离开选区工具视为确认当前选区（✕ 只由选区栏显式触发）。
+        regionSession: tool === 'region' ? get().regionSession : null,
         ...(clearsPanel ? { toolPanel: null } : {})
       });
     },
@@ -1943,7 +1984,10 @@ export const useAppStore = create<AppState>((set, get) => {
     notify: (message, tone = 'info') => {
       const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       set({ toasts: [...get().toasts.slice(-2), { id, message, tone }] });
-      window.setTimeout(() => get().dismissToast(id), 2800);
+      // 单元测试/主进程没有 window：保留消息本身，但不再排定自动消失。
+      if (typeof window !== 'undefined') {
+        window.setTimeout(() => get().dismissToast(id), 2800);
+      }
     },
 
     dismissToast: (id) => set({ toasts: get().toasts.filter((toast) => toast.id !== id) }),
@@ -2191,6 +2235,7 @@ export const useAppStore = create<AppState>((set, get) => {
         selection: selection.filter((id) => Boolean(getObject(previous, id))),
         pendingSnapshot: null,
         dragPreview: null,
+        regionSession: null,
         isDirty: true
       });
     },
@@ -2206,6 +2251,7 @@ export const useAppStore = create<AppState>((set, get) => {
         selection: selection.filter((id) => Boolean(getObject(next, id))),
         pendingSnapshot: null,
         dragPreview: null,
+        regionSession: null,
         isDirty: true
       });
     },
@@ -2231,6 +2277,56 @@ export const useAppStore = create<AppState>((set, get) => {
         dragPreview: null,
         propertiesOpen: selection.length > 0 && get().autoOpenProperties ? true : get().propertiesOpen
       });
+    },
+
+    beginRegionSession: (ids) => {
+      const { doc, past, isDirty } = get();
+      const unique = [...new Set(ids)];
+      if (unique.length === 0) {
+        set({ selection: [], regionSession: null });
+        return;
+      }
+      get().setSelection(unique);
+      set({
+        regionSession: {
+          ids: unique,
+          startDoc: doc,
+          pastCount: past.length,
+          wasDirty: isDirty
+        }
+      });
+    },
+
+    syncRegionSessionSelection: (ids) => {
+      const session = get().regionSession;
+      if (!session) return;
+      const unique = [...new Set(ids)];
+      if (unique.length === 0) {
+        set({ regionSession: null });
+        return;
+      }
+      set({ regionSession: { ...session, ids: unique } });
+    },
+
+    confirmRegionSession: () => {
+      if (!get().regionSession) return;
+      set({ regionSession: null });
+    },
+
+    cancelRegionSession: () => {
+      const session = get().regionSession;
+      if (!session) return;
+      set({
+        doc: session.startDoc,
+        past: get().past.slice(0, session.pastCount),
+        future: [],
+        selection: [],
+        regionSession: null,
+        pendingSnapshot: null,
+        dragPreview: null,
+        isDirty: session.wasDirty
+      });
+      get().notify('已取消本次选区及操作', 'info');
     },
 
     selectAll: () => {
@@ -2308,7 +2404,7 @@ export const useAppStore = create<AppState>((set, get) => {
       get().addObjects(shifted.layers[0]?.objects ?? [], layer.id);
     },
 
-    clearSelection: () => set({ selection: [] }),
+    clearSelection: () => set({ selection: [], regionSession: null }),
 
     addObjects: (objects, layerId) => {
       const { doc } = get();
@@ -2366,7 +2462,8 @@ export const useAppStore = create<AppState>((set, get) => {
       // 与橡皮共用善后流程：清理空编组、解除已断开的芳香环、重算编组包围盒。
       const next = eraseObjects(doc, [...ids]);
       get().updateDoc(next, true);
-      set({ selection: [] });
+      // 删除是显式操作：选区会话到此结束，不再提供“整体回滚”语义。
+      set({ selection: [], regionSession: null });
     },
 
     duplicateObject: (id) => {

@@ -6,6 +6,7 @@ export type ID = string;
 
 export type ToolId =
   | 'select'
+  | 'region'
   | 'node'
   | 'pen'
   | 'brush'

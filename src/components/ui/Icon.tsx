@@ -25,6 +25,14 @@ function renderIcon(name: IconName): ReactNode {
           <path d="M12.7 13.1l4.3 4.3" />
         </>
       );
+    case 'marquee':
+      return (
+        <>
+          <rect x="3.4" y="5" width="17.2" height="14" rx="1.4" strokeDasharray="3.2 2.4" />
+          <path d="M3.4 9.6h17.2M3.4 14.4h17.2" opacity="0.45" />
+          <path d="M8 12.2l2.6 2.6 5.4-5.4" />
+        </>
+      );
     case 'node':
       return (
         <>
