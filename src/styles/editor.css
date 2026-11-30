@@ -3473,11 +3473,17 @@ html[data-rail-labels='true'] .rail-btn::after {
   --chem-cols: 7;
 }
 
-/* 元素二级面板按 ⅠA–ⅥA 主族周期表摆放：首列周期号，首行族号。 */
+/* 元素二级面板按完整周期表摆放：首列周期号，首行 A/B 族号。 */
 .chem-periodic {
   grid-template-columns: 32px repeat(6, minmax(0, 1fr));
   grid-template-rows: 20px repeat(4, 30px);
   gap: 4px;
+}
+
+.chem-periodic--full {
+  grid-template-columns: 24px repeat(18, minmax(24px, 1fr));
+  grid-template-rows: 20px repeat(6, 38px) 6px 38px;
+  gap: 2px;
 }
 
 .chem-periodic__corner,
@@ -3520,6 +3526,40 @@ html[data-rail-labels='true'] .rail-btn::after {
 
 .chem-subpanel__body .mode-dock__item > svg {
   flex: none;
+}
+
+.chem-periodic__f-label {
+  grid-column: 1;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.chem-periodic--full .chem-periodic__element {
+  display: grid;
+  grid-template-rows: 10px 1fr 10px;
+  justify-items: center;
+  align-items: center;
+  height: 100%;
+  padding: 2px;
+  gap: 0;
+  line-height: 1;
+  text-align: center;
+}
+
+.chem-periodic__number,
+.chem-periodic__mass {
+  font-size: var(--fs-xs);
+  line-height: 1;
+  color: var(--text-3);
+}
+
+.chem-periodic__number {
+  justify-self: start;
+}
+
+.chem-periodic__symbol {
+  font-size: var(--fs-sm);
+  font-weight: 600;
 }
 
 /* 底部行为行（固定化学键 / 环大小 / 默认式样 / 插入）：跨满整行，

@@ -1,6 +1,11 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import type { WheelEvent as ReactWheelEvent } from 'react';
 import { ARROW_PRESETS, ATOM_PRESETS, BOND_PRESETS } from '../../core/chemistry/presets';
+import {
+  PERIODIC_ELEMENTS,
+  PERIODIC_GROUP_LABELS,
+  type PeriodicElement
+} from '../../core/chemistry/periodicTable';
 import { RING_TEMPLATES } from '../../core/chemistry/rings';
 import { DEFAULT_FONT_FAMILY, FONT_CHOICES, SHAPE_TOOL_IDS, TOOL_MAP } from '../../core/tools';
 import {
@@ -588,81 +593,70 @@ export function ToolModeBar() {
     }
     if (id === 'element' || id === 'group') {
       const presets = ATOM_PRESETS.filter((preset) => preset.kind === id);
-      const groups = [
-        { value: 1, label: 'ⅠA' },
-        { value: 2, label: 'ⅡA' },
-        { value: 3, label: 'ⅢA' },
-        { value: 4, label: 'ⅣA' },
-        { value: 5, label: 'ⅤA' },
-        { value: 6, label: 'ⅥA' }
-      ];
-      const periods = [1, 2, 3, 4];
-      const periodicPresets = presets.filter(
-        (preset) => preset.mainGroup && preset.mainGroup <= 6
-      );
+      const renderPeriodicElement = (element: PeriodicElement, row: number) => {
+        const active = chem.element.toUpperCase() === element.symbol.toUpperCase();
+        return (
+          <button
+            key={element.symbol}
+            type="button"
+            data-atom={element.symbol}
+            data-atomic-number={element.atomicNumber}
+            data-relative-mass={element.relativeAtomicMass}
+            title={`${element.name} ${element.symbol} · ${element.groupLabel} · 原子序数 ${element.atomicNumber} · 相对原子质量 ${element.relativeAtomicMass}`}
+            className={`mode-dock__item chem-periodic__element${active ? ' is-active' : ''}`}
+            style={{ gridColumn: element.column + 2, gridRow: row }}
+            onClick={() => {
+              setChem({
+                element: element.symbol,
+                atomPresetId: element.symbol,
+                atomCategory: id
+              });
+              setTool('atom');
+            }}
+          >
+            <span className="chem-periodic__number">{element.atomicNumber}</span>
+            <span className="chem-periodic__symbol">{element.symbol}</span>
+            <span className="chem-periodic__mass">{element.relativeAtomicMass}</span>
+          </button>
+        );
+      };
       return (
         <>
           <header className="chem-subpanel__head">{close}</header>
           {id === 'element' ? (
             <div
-              className="chem-subpanel__body chem-periodic"
+              className="chem-subpanel__body chem-periodic chem-periodic--full"
               data-testid="atom-preset-grid"
-              aria-label="主族元素周期表（ⅠA–ⅥA）"
+              aria-label="元素周期表（周期 1–6）"
             >
               <span className="chem-periodic__corner">周期</span>
-              {groups.map((group) => (
-                <span
-                  key={group.label}
-                  className="chem-periodic__group"
-                  style={{ gridColumn: group.value + 2, gridRow: 1 }}
-                >
-                  {group.label}
-                </span>
-              ))}
-              {periods.map((period) => (
+              {PERIODIC_GROUP_LABELS.map((label, index) =>
+                label ? (
+                  <span
+                    key={`${label}-${index}`}
+                    className="chem-periodic__group"
+                    style={{ gridColumn: index + 2, gridRow: 1 }}
+                  >
+                    {label}
+                  </span>
+                ) : null
+              )}
+              {[1, 2, 3, 4, 5, 6].map((period) => (
                 <Fragment key={period}>
                   <span className="chem-periodic__period" style={{ gridRow: period + 1 }}>
                     {period}
                   </span>
-                  {groups.map((group) => {
-                    const preset = periodicPresets.find(
-                      (item) => item.mainGroup === group.value && item.period === period
-                    );
-                    if (!preset) {
-                      return (
-                        <span
-                          key={`${period}-${group.value}`}
-                          className="chem-periodic__cell"
-                          style={{ gridColumn: group.value + 2, gridRow: period + 1 }}
-                        />
-                      );
-                    }
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        data-atom={preset.id}
-                        title={preset.hint}
-                        className={`mode-dock__item${
-                          chem.atomPresetId === preset.id ? ' is-active' : ''
-                        }`}
-                        style={{ gridColumn: group.value + 2, gridRow: period + 1 }}
-                        onClick={() => {
-                          setChem({
-                            element: preset.element,
-                            atomPresetId: preset.id,
-                            atomCategory: id
-                          });
-                          setTool('atom');
-                        }}
-                      >
-                        <Icon name="atom" size={14} />
-                        {preset.display}
-                      </button>
-                    );
-                  })}
+                  {PERIODIC_ELEMENTS.filter(
+                    (element) => element.period === period && element.block !== 'f'
+                  ).map((element) => renderPeriodicElement(element, period + 1))}
                 </Fragment>
               ))}
+              <span className="chem-periodic__f-label" style={{ gridRow: 9 }}>
+                镧系
+              </span>
+              {PERIODIC_ELEMENTS.filter((element) => element.block === 'f').map((element) =>
+                renderPeriodicElement(element, 9)
+              )}
             </div>
           ) : (
             <div
