@@ -70,6 +70,7 @@ import {
 } from '../../core/brush';
 import { hasBrushMaterial } from '../../core/brushMaterial';
 import {
+  CHEM_ANCHOR_TOLERANCE,
   attachBondToGroup,
   attachObjectsToGroup,
   bondExistsBetween,
@@ -245,6 +246,11 @@ function chemAnchorScale(anchor: BondAnchor | null): number {
   return anchor
     ? bondAnchorScale(anchor, useAppStore.getState().chemAtomSize)
     : 1;
+}
+
+/** 所有化学连接共用的屏幕吸附半径，避免不同手势出现"吸得上/吸不上"的手感差异。 */
+function chemTolerance(zoom = 1): number {
+  return CHEM_ANCHOR_TOLERANCE / Math.max(0.05, zoom);
 }
 
 /**
@@ -587,32 +593,6 @@ function shapeSnapInfo(
     step,
     snapped: Math.abs(snappedPoint.x - point.x) > 0.01 || Math.abs(snappedPoint.y - point.y) > 0.01
   };
-}
-
-function findConnection(doc: VDrawDocument, point: Vec, tolerance: number): Vec | null {
-  let best: Vec | null = null;
-  let bestDistance = tolerance;
-  for (const obj of allObjects(doc)) {
-    if (!obj.visible) continue;
-    const layer = getLayerOfObject(doc, obj.id);
-    if (!layer?.visible || layer.locked) continue;
-    if (obj.type === 'atom') {
-      const distance = Math.hypot(obj.position.x - point.x, obj.position.y - point.y);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        best = obj.position;
-      }
-    } else if (obj.type === 'bond') {
-      for (const endpoint of [obj.start, obj.end]) {
-        const distance = Math.hypot(endpoint.x - point.x, endpoint.y - point.y);
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          best = endpoint;
-        }
-      }
-    }
-  }
-  return best;
 }
 
 /** 在编组内递归寻找可填充的最深层子对象。 */
@@ -2597,7 +2577,7 @@ export function CanvasStage() {
     const label = atomLabelFromChem(state.chem);
     // 吸附到最近的原子或键端点，保证标签与化学键严格对齐
     const anchor =
-      anchorOverride !== undefined ? anchorOverride : findBondAnchor(state.doc, point, 12 / zoom);
+      anchorOverride !== undefined ? anchorOverride : findBondAnchor(state.doc, point, chemTolerance(zoom));
     const anchorScale = chemAnchorScale(anchor);
 
     // 金属元素点在酸性官能团上：把酸性 H 替换为金属阳离子，生成酚盐/羧酸盐/磺酸盐。
@@ -3405,16 +3385,16 @@ export function CanvasStage() {
     if (drag.mode === 'bond' || drag.mode === 'arrow') {
       const layer = drawLayer(state.doc);
       if (!layer) return;
-      const tolerance = 11 / currentZoom;
       const startAnchor =
         drag.mode === 'bond'
-          ? findBondAnchor(state.doc, drag.origin, 10 / currentZoom)
+          ? findBondAnchor(state.doc, drag.origin, chemTolerance(currentZoom))
           : null;
       const startScale = chemAnchorScale(startAnchor);
       const baseLength = state.chemBondLength * startScale;
       const rawDistance = Math.hypot(point.x - drag.origin.x, point.y - drag.origin.y);
       const preferred = { x: point.x - drag.origin.x, y: point.y - drag.origin.y };
-      let end = findConnection(state.doc, point, tolerance) ?? point;
+      // 与落键共用同一锚点入口：元素中心优先，键两端与键身整段都可吸附。
+      let end = findBondAnchor(state.doc, point, chemTolerance(currentZoom))?.point ?? point;
       if (end === point) {
         if (state.snapEnabled && !alt) {
           end = gridPoint(end, state.doc, true, false);
@@ -3838,7 +3818,7 @@ export function CanvasStage() {
       const substituent = preset.kind === 'group' || preset.element === 'H';
       if (substituent) {
         // 已有端基：拖动绕母体锚点转向；单击仍保留“重贴标签”的原有行为。
-        const rotatable = rotatableGroupAt(state.doc, point, 14 / state.viewport.zoom);
+        const rotatable = rotatableGroupAt(state.doc, point, chemTolerance(state.viewport.zoom));
         if (rotatable) {
           const bondLength = Math.hypot(
             rotatable.atom.position.x - rotatable.anchor.point.x,
@@ -3856,7 +3836,7 @@ export function CanvasStage() {
           return;
         }
         // 从母体锚点拖出：方向由指针决定，脱离 12px 后仍保持挂接。
-        const anchor = findBondAnchor(state.doc, point, 14 / state.viewport.zoom);
+        const anchor = findBondAnchor(state.doc, point, chemTolerance(state.viewport.zoom));
         if (anchor) {
           beginDrag('atom-link', point, local, {
             origin: anchor.point,
@@ -4213,7 +4193,7 @@ export function CanvasStage() {
         return;
       }
       const origin =
-        findConnection(state.doc, point, 12 / state.viewport.zoom) ??
+        findBondAnchor(state.doc, point, chemTolerance(state.viewport.zoom))?.point ??
         gridPoint(point, state.doc, state.snapEnabled, event.altKey);
       beginDrag(activeTool === 'bond' ? 'bond' : 'arrow', point, local, { origin });
       setPreview(null);
@@ -4359,7 +4339,7 @@ export function CanvasStage() {
           // 金属工具与成键工具一致：圆形光标落在真正被替换的 O 上。
           setBondHover({ kind: 'atom', point: metalAcidPoint });
         } else {
-          const anchor = findBondAnchor(state.doc, point, 11 / state.viewport.zoom);
+          const anchor = findBondAnchor(state.doc, point, chemTolerance(state.viewport.zoom));
           if (anchor) {
             setBondHover({ kind: 'atom', point: anchor.point });
           } else {
@@ -4381,7 +4361,7 @@ export function CanvasStage() {
       }
       // 化学键悬停：显示下一段键的虚线预演与连接角，点击前就能看到锯齿方向。
       if (activeTool === 'bond') {
-        const anchor = findBondAnchor(state.doc, point, 11 / state.viewport.zoom);
+        const anchor = findBondAnchor(state.doc, point, chemTolerance(state.viewport.zoom));
         if (anchor && maxNewBondOrderForAnchor(anchor) >= 1) {
           const anchorScale = chemAnchorScale(anchor);
           const geometry = nextChainBond(
@@ -4411,7 +4391,7 @@ export function CanvasStage() {
           ATOM_PRESETS.find((item) => item.id === state.chem.atomPresetId) ?? ATOM_PRESETS[0];
         const substituent = preset.kind === 'group' || preset.element === 'H';
         const anchor = substituent
-          ? findBondAnchor(state.doc, point, 72 / state.viewport.zoom)
+          ? findBondAnchor(state.doc, point, chemTolerance(state.viewport.zoom))
           : null;
         if (anchor && maxNewBondOrderForAnchor(anchor) >= 1) {
           const geometry = substituentGeometry(
@@ -4683,14 +4663,14 @@ export function CanvasStage() {
     if (!layer || layer.locked) return true;
     const zoom = state.viewport.zoom;
     const targetAnchor =
-      findBondAnchor(state.doc, targetPoint, 10 / zoom) ??
+      findBondAnchor(state.doc, targetPoint, chemTolerance(zoom)) ??
       nearestRingAnchor(state.doc, targetPoint);
     const directTarget =
       targetAnchor &&
       Math.hypot(
         targetAnchor.point.x - targetPoint.x,
         targetAnchor.point.y - targetPoint.y
-      ) <= 12 / zoom &&
+      ) <= chemTolerance(zoom) &&
       Math.hypot(targetAnchor.point.x - anchor.point.x, targetAnchor.point.y - anchor.point.y) > 6
         ? targetAnchor
         : null;
@@ -4780,19 +4760,17 @@ export function CanvasStage() {
           }
         }
       }
-      const connection = findConnection(state.doc, endPoint, 7);
-      if (connection) {
-        const connectionAnchor = findBondAnchor(state.doc, connection, 3);
-        if (
-          connectionAnchor &&
-          Math.hypot(
-            connectionAnchor.point.x - anchor.point.x,
-            connectionAnchor.point.y - anchor.point.y
-          ) > 6
-        ) {
-          endPoint = connectionAnchor.point;
-          limitAnchor = connectionAnchor;
-        }
+      // 规范落点吸到已有结构时，统一取锚点坐标（元素中心优先），不移动被连接元素。
+      const connectionAnchor = findBondAnchor(state.doc, endPoint, chemTolerance(zoom));
+      if (
+        connectionAnchor &&
+        Math.hypot(
+          connectionAnchor.point.x - anchor.point.x,
+          connectionAnchor.point.y - anchor.point.y
+        ) > 6
+      ) {
+        endPoint = connectionAnchor.point;
+        limitAnchor = connectionAnchor;
       }
     }
 
@@ -4839,25 +4817,19 @@ export function CanvasStage() {
     const state = useAppStore.getState();
     const layer = drawLayer(state.doc);
     if (!layer || layer.locked) return;
-    const tolerance = 11 / state.viewport.zoom;
     // 以按下时的原始指针位置判断单击，避免网格吸附把单击误判成拖拽
     const clicked = Math.hypot(point.x - drag.startPage.x, point.y - drag.startPage.y) < 5;
 
-    // 拖拽成键必须与单击成键共用同一套目标吸附/价层/编组逻辑。
-    // 之前只有单击分支做这些校验，拖拽会绕过它们生成超价、重复或环内键。
+    // 所有成键手势（单击 / 拖拽 / 从空白拖到结构）都落到同一个落键入口。
     if (!clicked && drag.mode === 'bond') {
-      const originAnchor = findBondAnchor(
-        state.doc,
-        drag.origin,
-        10 / state.viewport.zoom
-      );
+      const originAnchor = findBondAnchor(state.doc, drag.origin, chemTolerance(state.viewport.zoom));
+      const targetAnchor =
+        findBondAnchor(state.doc, point, chemTolerance(state.viewport.zoom)) ??
+        nearestRingAnchor(state.doc, point);
       if (originAnchor) {
         createBondFromAnchor(originAnchor, point);
         return;
       }
-      const targetAnchor =
-        findBondAnchor(state.doc, point, 10 / state.viewport.zoom) ??
-        nearestRingAnchor(state.doc, point);
       if (targetAnchor) {
         createBondFromAnchor(targetAnchor, drag.origin);
         return;
@@ -4897,105 +4869,14 @@ export function CanvasStage() {
         return;
       }
 
-      // 2) 点在原子/键端点上：按杂化与剩余化合价计算规范几何后延伸
-      const originAnchor =
-        findBondAnchor(state.doc, drag.origin, 10 / state.viewport.zoom) ?? null;
+      // 2) 点在原子/键端点/键身上：目标吸附、价层校验、编组落键统一交给 createBondFromAnchor
+      const originAnchor = findBondAnchor(state.doc, drag.origin, chemTolerance(state.viewport.zoom));
       const targetAnchor =
-        findBondAnchor(state.doc, point, 10 / state.viewport.zoom) ??
+        findBondAnchor(state.doc, point, chemTolerance(state.viewport.zoom)) ??
         nearestRingAnchor(state.doc, point);
       const anchor = originAnchor ?? targetAnchor;
       if (anchor) {
-        const anchorScale = chemAnchorScale(anchor);
-        const anchorLimit = maxNewBondOrderForAnchor(anchor);
-        const requestedOrder = bondOrderForType(state.chem.bondType);
-        const plannedOrder = Math.max(1, Math.min(requestedOrder, anchorLimit));
-        // 从一个已有原子/端点拖到另一个原子/端点时，直接连接两点。
-        // 只有没有明确目标时才回退到“标准键长 + 规范键角”的链增长。
-        const directTarget =
-          originAnchor &&
-          targetAnchor &&
-          Math.hypot(targetAnchor.point.x - originAnchor.point.x, targetAnchor.point.y - originAnchor.point.y) > 6
-            ? targetAnchor
-            : null;
-        if (directTarget) {
-          if (bondExistsBetween(state.doc, anchor.point, directTarget.point)) {
-            state.notify('这两个原子之间已存在化学键', 'warn');
-            return;
-          }
-          const plan = resolveNewBondType(anchor, directTarget, state.chem.bondType);
-          if (!plan.ok) {
-            state.notify(plan.reason ?? '两端原子价层已无空余容量，无法连接', 'warn');
-            return;
-          }
-          const bondType = plan.bondType ?? state.chem.bondType;
-          if (plan.adjusted) state.notify(plan.reason ?? '键型已按价层容量调整', 'info');
-          const bond = makeChemBond(
-            layer.id,
-            anchor.point,
-            directTarget.point,
-            bondType,
-            Math.max(anchorScale, chemAnchorScale(directTarget))
-          );
-          if (anchor.group) {
-            const attached = attachBondToGroup(state.doc, anchor.group.id, bond);
-            if (attached) {
-              state.updateDoc(attached, true);
-              state.setSelection([bond.id]);
-              return;
-            }
-          }
-          addWithSymmetry([bond]);
-          return;
-        }
-
-        const preferred = {
-          x: point.x - anchor.point.x,
-          y: point.y - anchor.point.y
-        };
-        const geometry = nextChainBond(
-          state.doc,
-          anchor,
-          preferred,
-          plannedOrder,
-          state.chemBondLength * anchorScale
-        );
-        if (!geometry) {
-          state.notify(`${anchor.element} 原子已无剩余化合价，无法继续成键`, 'warn');
-          return;
-        }
-        // 若规范落点正好落在已有原子/键端点上，则直接与之成键（符合绘图习惯）
-        const targetConnection = findConnection(state.doc, geometry.end, 8);
-        const target = targetConnection ?? geometry.end;
-        if (bondExistsBetween(state.doc, geometry.start, target)) {
-          state.notify('该位置已存在化学键', 'warn');
-          return;
-        }
-        const snapAnchor = targetConnection ? findBondAnchor(state.doc, target, 3) : null;
-        // 两端元素的键数/键级统一走价层校验（O 两单一双、S 最多六单键等）
-        const plan = resolveNewBondType(anchor, snapAnchor, state.chem.bondType);
-        if (!plan.ok) {
-          state.notify(plan.reason ?? '该原子价层已无空余容量，无法继续成键', 'warn');
-          return;
-        }
-        const bondType = plan.bondType ?? state.chem.bondType;
-        if (plan.adjusted) state.notify(plan.reason ?? '键型已按价层容量调整', 'info');
-        const bond = makeChemBond(
-          layer.id,
-          geometry.start,
-          target,
-          bondType,
-          anchorScale
-        );
-        if (anchor.group) {
-          // 苯环上长出的取代基并入环编组，随环一起移动/旋转
-          const attached = attachBondToGroup(state.doc, anchor.group.id, bond);
-          if (attached) {
-            state.updateDoc(attached, true);
-            state.setSelection([bond.id]);
-            return;
-          }
-        }
-        addWithSymmetry([bond]);
+        createBondFromAnchor(anchor, point);
         return;
       }
 
@@ -5011,8 +4892,10 @@ export function CanvasStage() {
       return;
     }
 
-    const connection = findConnection(state.doc, point, tolerance);
-    const startAnchor = findBondAnchor(state.doc, drag.origin, 6);
+    // 空白拖拽兜底：仍走同一锚点入口，让箭头/偶发漏判的化学键也吸附到元素中心。
+    const connection =
+      findBondAnchor(state.doc, point, chemTolerance(state.viewport.zoom))?.point ?? null;
+    const startAnchor = findBondAnchor(state.doc, drag.origin, chemTolerance(state.viewport.zoom));
     const startScale = drag.mode === 'bond' ? chemAnchorScale(startAnchor) : 1;
     const baseBondLength = state.chemBondLength * startScale;
     let end = connection ?? point;

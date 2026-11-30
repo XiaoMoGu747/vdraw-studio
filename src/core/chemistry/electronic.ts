@@ -184,3 +184,31 @@ export function hybridizationLabel(hybridization: Hybridization): string {
   if (hybridization === 'sp3') return 'sp³';
   return '未知杂化';
 }
+
+/** 杂化类型对应的 σ 骨架轨道数：s=1、sp=2、sp²=3、sp³=4。 */
+export function sigmaOrbitalsFor(hybridization: Hybridization): number {
+  if (hybridization === 's') return 1;
+  if (hybridization === 'sp') return 2;
+  if (hybridization === 'sp2') return 3;
+  if (hybridization === 'sp3') return 4;
+  return 4;
+}
+
+/**
+ * 当前元素在当前杂化状态下最多还能容纳多少个 σ 键。
+ *
+ * 第二周期严格按杂化轨道数扣除孤对（O 的 sp³ 四轨道中两对被孤对占据，
+ * 因此只剩两个 σ 键）；第三周期以后若元素常见价态超过轨道数（如 S 的六价），
+ * 则按扩展价态放宽，保留超价分子的画法。
+ */
+export function hybridSigmaCapacity(
+  element: string,
+  charge: number,
+  hybridization: Hybridization,
+  lonePairs = 0
+): number {
+  const orbitals = sigmaOrbitalsFor(hybridization);
+  const expanded = maxValenceFor(element, charge);
+  const base = expanded !== null && expanded > orbitals ? expanded : orbitals;
+  return Math.max(0, base - Math.max(0, lonePairs));
+}

@@ -14,6 +14,11 @@ let closeRequested = false;
 let rendererReady = false;
 
 const { runSmokeFlow } = require('./smoke.cjs');
+const {
+  rememberExportDir,
+  exportDefaultPath,
+  openDefaultPath
+} = require('./export-state.cjs');
 
 const SAVE_FOLDER_NAME = 'VDraw保存';
 const RASTER_MAX_BYTES = 32 * 1024 * 1024;
@@ -238,6 +243,7 @@ if (!gotLock) {
       }
       const result = await dialog.showOpenDialog(mainWindow, {
         title: '打开 VDraw 文档',
+        defaultPath: openDefaultPath(app.getPath('userData')),
         properties: ['openFile'],
         filters: [
           { name: 'VDraw 文档', extensions: ['vdraw'] },
@@ -309,7 +315,7 @@ if (!gotLock) {
         const safeName = String(defaultName || '未命名').replace(/[\\/:*?"<>|]/g, '_');
         const result = await dialog.showSaveDialog(mainWindow, {
           title: '导出',
-          defaultPath: path.join(app.getPath('documents'), safeName),
+          defaultPath: exportDefaultPath(app.getPath('userData'), app.getPath('documents'), safeName),
           filters: Array.isArray(filters) && filters.length > 0 ? filters : undefined
         });
         if (result.canceled || !result.filePath) return { canceled: true };
@@ -322,6 +328,7 @@ if (!gotLock) {
       const tempPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
       await fs.promises.writeFile(tempPath, buffer);
       await fs.promises.rename(tempPath, targetPath);
+      if (!isSmoke) rememberExportDir(app.getPath('userData'), targetPath);
       return { canceled: false, path: targetPath };
     });
 
@@ -350,7 +357,7 @@ if (!gotLock) {
         const safeName = String(defaultName || '未命名').replace(/[\\/:*?"<>|]/g, '_');
         const result = await dialog.showSaveDialog(mainWindow, {
           title: '导出 PDF',
-          defaultPath: path.join(app.getPath('documents'), safeName),
+          defaultPath: exportDefaultPath(app.getPath('userData'), app.getPath('documents'), safeName),
           filters: [{ name: 'PDF 文档', extensions: ['pdf'] }]
         });
         if (result.canceled || !result.filePath) return { canceled: true };
@@ -397,6 +404,7 @@ if (!gotLock) {
         const tempPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
         await fs.promises.writeFile(tempPath, pdf);
         await fs.promises.rename(tempPath, targetPath);
+        if (!isSmoke) rememberExportDir(app.getPath('userData'), targetPath);
         return { canceled: false, path: targetPath };
       } finally {
         if (printWindow && !printWindow.isDestroyed()) printWindow.destroy();
@@ -423,6 +431,7 @@ if (!gotLock) {
       } else {
         const result = await dialog.showOpenDialog(mainWindow, {
           title: '导入文件（可多选）',
+          defaultPath: openDefaultPath(app.getPath('userData')),
           properties: ['openFile', 'multiSelections'],
           filters: [
             {
@@ -499,6 +508,7 @@ if (!gotLock) {
       }
       const result = await dialog.showOpenDialog(mainWindow, {
         title: '导入 SVG',
+        defaultPath: openDefaultPath(app.getPath('userData')),
         properties: ['openFile'],
         filters: [{ name: 'SVG 矢量图', extensions: ['svg'] }]
       });

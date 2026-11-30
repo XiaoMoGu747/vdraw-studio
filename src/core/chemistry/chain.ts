@@ -15,6 +15,7 @@ import { BOND_TYPE_LABEL } from './presets';
 import { maxValenceFor } from './valence';
 import {
   bondingState,
+  hybridSigmaCapacity,
   hybridizationFor,
   hybridizationLabel,
   idealBondAngle,
@@ -25,6 +26,8 @@ import {
 
 /** 标准键长（文档单位，与页面 px 一致）。 */
 export const STANDARD_BOND_LENGTH = 40;
+/** 所有化学连接交互共用的吸附强度（调用处按 zoom 换算）。 */
+export const CHEM_ANCHOR_TOLERANCE = 11;
 const TOUCH_EPS = 1.4;
 const DEG = Math.PI / 180;
 
@@ -60,6 +63,9 @@ export interface BondAnchor {
   /** 是否属于任意环骨架（含环己烷等非芳香环） */
   onRing: boolean;
   element: string;
+  /** 命中来源，用于区分元素中心 / 键端点 / 键身；所有连接交互共用同一锚点结构。 */
+  sourceType?: 'atom' | 'bond-endpoint' | 'bond-body';
+  sourceId?: string;
 }
 
 export interface ChainBondGeometry {
@@ -112,39 +118,81 @@ function toAtomAt(doc: VDrawDocument, point: Vec, eps = 0.9): AtomObject | null 
 }
 
 /**
- * 命中可延伸的起点：优先原子标签，其次任意键端点（隐含碳）。
- * 返回化合价信息，供“按规范延伸碳链”判断方向与是否饱和。
+ * 化学连接的唯一锚点入口：元素中心、键两端、键身都在这里按同一口径命中。
+ *
+ * - 元素中心优先于同坐标的键端点，保证“键连元素”时作用坐标是元素中心；
+ * - 键身整段都可命中，但落点回落到该键最近的端点，保持拓扑连通；
+ * - 返回统一价层信息，所有绘制/拖拽路径据此判断方向与容量。
  */
-export function findBondAnchor(doc: VDrawDocument, point: Vec, tolerance = 7): BondAnchor | null {
-  let bestPoint: Vec | null = null;
-  let bestDistance = tolerance;
-  let bestAtom: AtomObject | null = null;
+export function findBondAnchor(
+  doc: VDrawDocument,
+  point: Vec,
+  tolerance = CHEM_ANCHOR_TOLERANCE
+): BondAnchor | null {
+  type Candidate = {
+    point: Vec;
+    atom: AtomObject | null;
+    distance: number;
+    priority: number;
+    sourceType: 'atom' | 'bond-endpoint' | 'bond-body';
+    sourceId: string;
+  };
+  let best: Candidate | null = null;
+  const consider = (candidate: Candidate) => {
+    if (candidate.distance > tolerance + 1e-6) return;
+    if (
+      !best ||
+      candidate.distance < best.distance - 1e-6 ||
+      (Math.abs(candidate.distance - best.distance) <= 1e-6 && candidate.priority > best.priority)
+    ) {
+      best = candidate;
+    }
+  };
 
   for (const obj of allObjects(doc)) {
     if (!interactiveObject(doc, obj)) continue;
     if (obj.type === 'atom') {
-      const d = distance(obj.position, point);
-      if (d <= bestDistance) {
-        bestDistance = d;
-        bestPoint = obj.position;
-        bestAtom = obj;
-      }
+      consider({
+        point: obj.position,
+        atom: obj,
+        distance: distance(obj.position, point),
+        priority: 3,
+        sourceType: 'atom',
+        sourceId: obj.id
+      });
     } else if (obj.type === 'bond') {
       for (const endpoint of [obj.start, obj.end]) {
-        const d = distance(endpoint, point);
-        if (d <= bestDistance) {
-          bestDistance = d;
-          bestPoint = endpoint;
-          bestAtom = null;
-        }
+        consider({
+          point: endpoint,
+          atom: null,
+          distance: distance(endpoint, point),
+          priority: 2,
+          sourceType: 'bond-endpoint',
+          sourceId: obj.id
+        });
+      }
+      // 键身整段都是作用区；命中后取离指针最近的端点作为落点，避免产生悬空 T 型节点。
+      const bodyDistance = distanceToSegment(point, obj.start, obj.end);
+      if (bodyDistance <= tolerance) {
+        const endpoint =
+          distance(obj.start, point) <= distance(obj.end, point) ? obj.start : obj.end;
+        consider({
+          point: endpoint,
+          atom: null,
+          distance: bodyDistance + 1e-4,
+          priority: 1,
+          sourceType: 'bond-body',
+          sourceId: obj.id
+        });
       }
     }
   }
-  if (!bestPoint) return null;
+  if (!best) return null;
 
-  const origin = bestPoint;
+  const selected = best as Candidate;
+  const origin = selected.point;
   const bonds = bondsTouching(doc, origin);
-  const atom = bestAtom ?? toAtomAt(doc, origin);
+  const atom = selected.atom ?? toAtomAt(doc, origin);
 
   let group: GroupObject | null = null;
   for (const bond of bonds) {
@@ -177,6 +225,8 @@ export function findBondAnchor(doc: VDrawDocument, point: Vec, tolerance = 7): B
   const lonePairs = atom?.label.lonePairs ?? 0;
   const state = bondingState(bonds, hydrogens, lonePairs, aromatic, ringIds);
   const hybridization = aromatic ? 'sp2' : hybridizationFor(state.orbitals, state.pi);
+  // 总键价（八隅体/扩展价态）与杂化轨道数（扣除孤对）共同限制可继续连接的 σ 键数。
+  const sigmaLimit = hybridSigmaCapacity(element, atom?.label.charge ?? 0, hybridization, lonePairs);
 
   return {
     point: origin,
@@ -187,12 +237,14 @@ export function findBondAnchor(doc: VDrawDocument, point: Vec, tolerance = 7): B
     pi: state.pi,
     used: state.used,
     capacity,
-    free: Math.max(0, capacity - state.used),
+    free: Math.max(0, Math.min(capacity - state.used, sigmaLimit - state.sigma)),
     orbitals: state.orbitals,
     hybridization,
     aromatic,
     onRing: Boolean(group) && ringBonds.length >= 2,
-    element
+    element,
+    sourceType: selected.sourceType,
+    sourceId: selected.sourceId
   };
 }
 
@@ -526,7 +578,9 @@ export function nextChainBond(
   preferred: Vec | null = null,
   bondOrder = 1,
   /** 目标键长：由「设置 → 化学 → 默认键长」传入，缺省用标准键长。 */
-  length = STANDARD_BOND_LENGTH
+  length = STANDARD_BOND_LENGTH,
+  /** 首个键也按 15° 吸附，与键-键拖拽共用同一手感；Shift 时传 0。 */
+  stepDeg = 15
 ): ChainBondGeometry | null {
   if (anchor.free <= 0) return null;
   const dirs = uniqueDirections(anchor.bonds, anchor.point);
@@ -541,7 +595,7 @@ export function nextChainBond(
   const preferredLength = preferred ? Math.hypot(preferred.x, preferred.y) : 0;
   const hasPreferred = preferredLength > 2;
   if (dirs.length === 0) {
-    direction = hasPreferred ? normalize(preferred!) : { x: 1, y: 0 };
+    direction = hasPreferred ? snapChemDirection(preferred!, stepDeg) : { x: 1, y: 0 };
   } else if (dirs.length === 1) {
     direction = pickChainDirection(doc, anchor, dirs[0], hasPreferred ? preferred : null, angleDeg);
   } else {
@@ -614,10 +668,14 @@ export function prevBondOrderType(type: BondType): BondType | null {
 
 /** 新增键时可用的最高键级，完全由价层 σ/π 容量推导。 */
 export function maxNewBondOrderForAnchor(anchor: BondAnchor): number {
-  return maxNewBondOrder(anchor.capacity, {
-    sigma: anchor.sigma,
-    pi: anchor.pi
-  });
+  // anchor.free 已合并总价态与杂化轨道限制，不能再绕过它直接按价态推导。
+  return Math.max(
+    0,
+    Math.min(
+      anchor.free,
+      maxNewBondOrder(anchor.capacity, { sigma: anchor.sigma, pi: anchor.pi })
+    )
+  );
 }
 
 /**

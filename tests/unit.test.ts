@@ -3,6 +3,7 @@ import test from 'node:test';
 import { pressureScale, strokeWidths, taperLengthFor } from '../src/core/brush';
 import { GRAIN_PATH_BUDGET, brushMaterialLayers } from '../src/core/brushMaterial';
 import {
+  CHEM_ANCHOR_TOLERANCE,
   bondAnchorScale,
   findBondAnchor,
   nextChainBond,
@@ -46,7 +47,11 @@ import { exportMol, exportSmiles } from '../src/core/io/chemExport';
 import { chemBondShape } from '../src/core/chemistry/render';
 import { buildBondGeometry } from '../src/core/chemistry/bonds';
 import { ATOM_PRESETS } from '../src/core/chemistry/presets';
-import { bondingState, maxValenceFor } from '../src/core/chemistry/electronic';
+import {
+  bondingState,
+  hybridSigmaCapacity,
+  maxValenceFor
+} from '../src/core/chemistry/electronic';
 import { acidicGroupAtomAt, planAcidicSalt } from '../src/core/chemistry/salts';
 import { ATOM_LABEL_GAP, atomLabelLayout, atomParts, flipGroupText } from '../src/core/chemistry/labels';
 import { ringBondInnerSide } from '../src/core/chemistry/benzene';
@@ -2723,6 +2728,67 @@ test('元素成键校验：O 两单一双、S 最多六单键，官能团标签�
   if (groupLabel) {
     assert.equal(resolveNewBondType(groupLabel, null, 'single').ok, false, '官能团标签是终基');
   }
+});
+
+test('统一锚点：元素中心优先于同坐标键端点，键身整段也可吸附', () => {
+  const layerId = 'layer';
+  const oxygen = createAtomObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 140, y: 200 },
+    emptyAtomLabel('O')
+  );
+  const bond = createBondObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 100, y: 200 },
+    { x: 140, y: 200 },
+    'single'
+  );
+  // 故意让原子排在键之前：同坐标时仍必须由元素中心胜出，而不是依赖遍历顺序。
+  const doc = docOf([oxygen, bond]);
+
+  const center = findBondAnchor(doc, { x: 140, y: 200 }, 3);
+  assert.ok(center);
+  assert.equal(center.sourceType, 'atom', '键连元素应取元素中心，而不是键末端');
+  assert.equal(center.atom?.id, oxygen.id);
+
+  const body = findBondAnchor(doc, { x: 110, y: 201 }, CHEM_ANCHOR_TOLERANCE);
+  assert.ok(body);
+  assert.equal(body.sourceType, 'bond-body', '键身也应落入作用区域');
+  assert.deepEqual(body.point, { x: 100, y: 200 }, '键身命中应回落到最近端点保持拓扑');
+});
+
+test('首个键与后续键共用 15° 吸附，Shift 保留自由角度', () => {
+  const layerId = 'layer';
+  const atom = createAtomObject(layerId, DEFAULT_STYLE, { x: 200, y: 200 }, emptyAtomLabel('C'));
+  const doc = docOf([atom]);
+  const anchor = findBondAnchor(doc, { x: 200, y: 200 }, 3);
+  assert.ok(anchor);
+  if (!anchor) return;
+  const snapped = nextChainBond(doc, anchor, { x: 40, y: 20 }, 1, 40);
+  const free = nextChainBond(doc, anchor, { x: 40, y: 20 }, 1, 40, 0);
+  assert.ok(snapped && free);
+  if (!snapped || !free) return;
+  assert.ok(Math.abs(snapped.angle - 30) < 0.001, `首键应吸附到 30°，实际 ${snapped.angle}`);
+  assert.ok(Math.abs(free.angle - 26.565) < 0.05, 'Shift 应保留指针方向');
+});
+
+test('杂化轨道限制连键数：C/N/O 按轨道扣除孤对，S 保留六价扩展', () => {
+  assert.equal(hybridSigmaCapacity('C', 0, 'sp3', 0), 4);
+  assert.equal(hybridSigmaCapacity('N', 0, 'sp3', 1), 3);
+  assert.equal(hybridSigmaCapacity('O', 0, 'sp3', 2), 2);
+  assert.equal(hybridSigmaCapacity('S', 0, 'sp3', 0), 6);
+
+  const layerId = 'layer';
+  const water = createAtomObject(layerId, DEFAULT_STYLE, { x: 200, y: 200 }, {
+    ...emptyAtomLabel('O'),
+    hydrogens: 2,
+    lonePairs: 2
+  });
+  const anchor = findBondAnchor(docOf([water]), { x: 200, y: 200 }, 3);
+  assert.ok(anchor);
+  assert.equal(anchor?.free, 0, 'H₂O 的 O 两个 σ 键加两对孤对应无剩余连接位');
 });
 
 test('深层命中：连通体内双击命中真实键/元素，而不是整组根节点', () => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import type { WheelEvent as ReactWheelEvent } from 'react';
 import { ARROW_PRESETS, ATOM_PRESETS, BOND_PRESETS } from '../../core/chemistry/presets';
 import { RING_TEMPLATES } from '../../core/chemistry/rings';
@@ -588,33 +588,105 @@ export function ToolModeBar() {
     }
     if (id === 'element' || id === 'group') {
       const presets = ATOM_PRESETS.filter((preset) => preset.kind === id);
+      const groups = [
+        { value: 1, label: 'ⅠA' },
+        { value: 2, label: 'ⅡA' },
+        { value: 3, label: 'ⅢA' },
+        { value: 4, label: 'ⅣA' },
+        { value: 5, label: 'ⅤA' },
+        { value: 6, label: 'ⅥA' }
+      ];
+      const periods = [1, 2, 3, 4];
+      const periodicPresets = presets.filter(
+        (preset) => preset.mainGroup && preset.mainGroup <= 6
+      );
       return (
         <>
           <header className="chem-subpanel__head">{close}</header>
-          {/* 元素 18 项排 6 列 3 行；官能团 21 项排 7 列 3 行。 */}
-          <div
-            className={`chem-subpanel__body${
-              id === 'element' ? ' chem-subpanel__body--6' : ' chem-subpanel__body--7'
-            }`}
-            data-testid="atom-preset-grid"
-          >
-            {presets.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                data-atom={preset.id}
-                title={preset.hint}
-                className={`mode-dock__item${chem.atomPresetId === preset.id ? ' is-active' : ''}`}
-                onClick={() => {
-                  setChem({ element: preset.element, atomPresetId: preset.id, atomCategory: id });
-                  setTool('atom');
-                }}
-              >
-                <Icon name={id === 'element' ? 'atom' : 'molecule'} size={14} />
-                {preset.display}
-              </button>
-            ))}
-          </div>
+          {id === 'element' ? (
+            <div
+              className="chem-subpanel__body chem-periodic"
+              data-testid="atom-preset-grid"
+              aria-label="主族元素周期表（ⅠA–ⅥA）"
+            >
+              <span className="chem-periodic__corner">周期</span>
+              {groups.map((group) => (
+                <span
+                  key={group.label}
+                  className="chem-periodic__group"
+                  style={{ gridColumn: group.value + 2, gridRow: 1 }}
+                >
+                  {group.label}
+                </span>
+              ))}
+              {periods.map((period) => (
+                <Fragment key={period}>
+                  <span className="chem-periodic__period" style={{ gridRow: period + 1 }}>
+                    {period}
+                  </span>
+                  {groups.map((group) => {
+                    const preset = periodicPresets.find(
+                      (item) => item.mainGroup === group.value && item.period === period
+                    );
+                    if (!preset) {
+                      return (
+                        <span
+                          key={`${period}-${group.value}`}
+                          className="chem-periodic__cell"
+                          style={{ gridColumn: group.value + 2, gridRow: period + 1 }}
+                        />
+                      );
+                    }
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-atom={preset.id}
+                        title={preset.hint}
+                        className={`mode-dock__item${
+                          chem.atomPresetId === preset.id ? ' is-active' : ''
+                        }`}
+                        style={{ gridColumn: group.value + 2, gridRow: period + 1 }}
+                        onClick={() => {
+                          setChem({
+                            element: preset.element,
+                            atomPresetId: preset.id,
+                            atomCategory: id
+                          });
+                          setTool('atom');
+                        }}
+                      >
+                        <Icon name="atom" size={14} />
+                        {preset.display}
+                      </button>
+                    );
+                  })}
+                </Fragment>
+              ))}
+            </div>
+          ) : (
+            <div
+              className="chem-subpanel__body chem-subpanel__body--7"
+              data-testid="atom-preset-grid"
+            >
+              {presets.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-atom={preset.id}
+                  title={preset.hint}
+                  className={`mode-dock__item${chem.atomPresetId === preset.id ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setChem({ element: preset.element, atomPresetId: preset.id, atomCategory: id });
+                    setTool('atom');
+                  }}
+                >
+                  <Icon name="molecule" size={14} />
+                  {preset.display}
+                </button>
+              ))}
+            </div>
+          )}
           {id === 'element' ? (
             <span className="chem-subpanel__foot" role="group" aria-label="元素选择选项">
               <button

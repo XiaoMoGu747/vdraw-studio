@@ -3473,6 +3473,40 @@ html[data-rail-labels='true'] .rail-btn::after {
   --chem-cols: 7;
 }
 
+/* 元素二级面板按 ⅠA–ⅥA 主族周期表摆放：首列周期号，首行族号。 */
+.chem-periodic {
+  grid-template-columns: 32px repeat(6, minmax(0, 1fr));
+  grid-template-rows: 20px repeat(4, 30px);
+  gap: 4px;
+}
+
+.chem-periodic__corner,
+.chem-periodic__group,
+.chem-periodic__period,
+.chem-periodic__cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.chem-periodic__group {
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.chem-periodic__period {
+  grid-column: 1;
+}
+
+.chem-periodic__cell {
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  opacity: 0.4;
+}
+
 .chem-subpanel__body .mode-dock__item {
   height: 30px;
   padding: 0 8px;
