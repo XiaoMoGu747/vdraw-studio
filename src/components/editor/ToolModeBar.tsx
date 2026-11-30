@@ -615,6 +615,32 @@ export function ToolModeBar() {
               </button>
             ))}
           </div>
+          {id === 'element' ? (
+            <span className="chem-subpanel__foot" role="group" aria-label="元素选择选项">
+              <button
+                type="button"
+                className={`chem-param${chem.elementPick ? ' is-active' : ''}`}
+                data-testid="element-pick"
+                aria-pressed={Boolean(chem.elementPick)}
+                title="开启后点击单个元素只选中它，便于把化学键直接接到该元素"
+                onClick={() => setChem({ elementPick: !chem.elementPick })}
+              >
+                <span className="chem-param__name">元素单选</span>
+                <span className="chem-param__hint">
+                  {chem.elementPick ? '点击元素仅选它' : '点击原子选中整个结构'}
+                </span>
+              </button>
+            </span>
+          ) : (
+            <span className="chem-subpanel__foot" data-testid="group-direction-hint">
+              <span className="chem-param">
+                <span className="chem-param__name">方向可调</span>
+                <span className="chem-param__hint">
+                  从原子拖出按 15° 吸附；拖动已有端基可转向
+                </span>
+              </span>
+            </span>
+          )}
         </>
       );
     }

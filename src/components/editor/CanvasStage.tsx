@@ -25,9 +25,11 @@ import {
   expandSelection,
   findAtomAt,
   findFillTarget,
+  getAncestors,
   getLayerOfObject,
   getObject,
   getObjectBounds,
+  hitTestDeep,
   hitTestDocument,
   hitTestObject,
   pointInPolygon,
@@ -58,7 +60,7 @@ import {
   makeNode
 } from '../../core/factory';
 import { BOND_TYPE_LABEL, ATOM_PRESETS } from '../../core/chemistry/presets';
-import { ATOM_FONT_SIZE } from '../../core/chemistry/labels';
+import { ATOM_FONT_SIZE, estimateAtomHitRadius } from '../../core/chemistry/labels';
 import { SHAPE_TOOL_IDS, TOOL_MAP, brushPresetOf } from '../../core/tools';
 import {
   brushOutlineData,
@@ -79,6 +81,9 @@ import {
   nearestRingAnchor,
   nextBondOrderType,
   nextChainBond,
+  resolveNewBondType,
+  substituentGeometry,
+  bondsTouching,
   validateBondUpgrade,
   STANDARD_BOND_LENGTH,
   type BondAnchor
@@ -276,6 +281,58 @@ function makeChemAtom(
   });
 }
 
+/** 重贴标签只改元素/基团身份，保留用户已录入的电荷/同位素/氢数等语义。 */
+function relabelAtomDoc(doc: VDrawDocument, id: string, label: AtomLabelData): VDrawDocument {
+  return replaceObject(doc, id, (obj) =>
+    obj.type === 'atom'
+      ? {
+          ...obj,
+          label: {
+            ...label,
+            charge: obj.label.charge,
+            isotope: obj.label.isotope,
+            radical: obj.label.radical,
+            lonePairs: obj.label.lonePairs,
+            hydrogens: obj.label.hydrogens,
+            fontSize: obj.label.fontSize
+          }
+        }
+      : obj
+  );
+}
+
+/**
+ * 命中只有一个连接键的官能团标签，并取出它绕之旋转的母体锚点。
+ * 这类端基可拖动改向；多键标签/普通元素仍走原有的重贴标签逻辑。
+ */
+function rotatableGroupAt(
+  doc: VDrawDocument,
+  point: Vec,
+  tolerance: number
+): { atom: AtomObject; bond: BondObject; anchor: BondAnchor } | null {
+  const candidates = allObjects(doc).filter(
+    (obj): obj is AtomObject =>
+      obj.type === 'atom' &&
+      Boolean(obj.label.group) &&
+      obj.visible &&
+      !obj.locked &&
+      Math.hypot(obj.position.x - point.x, obj.position.y - point.y) <=
+        estimateAtomHitRadius(obj) + tolerance
+  );
+  const atom = candidates[candidates.length - 1] ?? null;
+  if (!atom) return null;
+  const bonds = bondsTouching(doc, atom.position, 2.5);
+  if (bonds.length !== 1) return null;
+  const bond = bonds[0];
+  const anchorPoint =
+    Math.hypot(bond.start.x - atom.position.x, bond.start.y - atom.position.y) <
+    Math.hypot(bond.end.x - atom.position.x, bond.end.y - atom.position.y)
+      ? bond.end
+      : bond.start;
+  const anchor = findBondAnchor(doc, anchorPoint, 3);
+  return anchor ? { atom, bond, anchor } : null;
+}
+
 const CHEM_ARROW_STYLE: Style = {
   fill: { type: 'none' },
   stroke: {
@@ -298,6 +355,8 @@ type DragMode =
   | 'marquee'
   | 'create'
   | 'bond'
+  | 'atom-link'
+  | 'group-angle'
   | 'arrow'
   | 'node'
   | 'curve'
@@ -343,6 +402,11 @@ interface DragState {
   eraseAllLayers?: boolean;
   /** 本次手势内已降过键级的化学键：一次按下→抬起只降一级。 */
   erasedBondIds?: Set<string>;
+  /** 官能团方向拖拽：起点锚点与当前正在调整的对象。 */
+  chemAnchor?: BondAnchor;
+  chemTargetId?: string;
+  chemBondId?: string;
+  chemLength?: number;
   discardClick?: boolean;
   /**
    * move / rotate 的拖拽期预览：只改 SVG transform，不写文档。
@@ -1599,6 +1663,8 @@ export function CanvasStage() {
     angle: number;
     connection: number | null;
     ghost: boolean;
+    /** 官能团预演时显示将落下的标签。 */
+    label?: string;
   } | null>(null);
   /** 旋转拖动中的实时角度提示。 */
   const [rotateHint, setRotateHint] = useState<{
@@ -2510,7 +2576,16 @@ export function CanvasStage() {
     });
   }
 
-  function addAtomAt(point: Vec) {
+  /**
+   * 放置原子/官能团。preferred 为指针方向（拖拽时传入），无方向时沿用规范链增长；
+   * anchorOverride 让拖拽落点远离起点后仍挂在起点锚上。
+   */
+  function addAtomAt(
+    point: Vec,
+    preferred: Vec | null = null,
+    anchorOverride: BondAnchor | null | undefined = undefined,
+    freeAngle = false
+  ) {
     const state = useAppStore.getState();
     const layer = drawLayer(state.doc);
     if (!layer || layer.locked) {
@@ -2521,7 +2596,8 @@ export function CanvasStage() {
       ATOM_PRESETS.find((item) => item.id === state.chem.atomPresetId) ?? ATOM_PRESETS[0];
     const label = atomLabelFromChem(state.chem);
     // 吸附到最近的原子或键端点，保证标签与化学键严格对齐
-    const anchor = findBondAnchor(state.doc, point, 12 / zoom);
+    const anchor =
+      anchorOverride !== undefined ? anchorOverride : findBondAnchor(state.doc, point, 12 / zoom);
     const anchorScale = chemAnchorScale(anchor);
 
     // 金属元素点在酸性官能团上：把酸性 H 替换为金属阳离子，生成酚盐/羧酸盐/磺酸盐。
@@ -2603,13 +2679,10 @@ export function CanvasStage() {
         state.notify('该位置已有氢原子', 'info');
         return;
       }
-      const geometry = nextChainBond(
-        state.doc,
-        anchor,
-        null,
-        1,
-        state.chemBondLength * anchorScale
-      );
+      const length = state.chemBondLength * anchorScale;
+      const geometry = preferred
+        ? substituentGeometry(state.doc, anchor, preferred, length, freeAngle ? 0 : 15)
+        : nextChainBond(state.doc, anchor, null, 1, length);
       if (!geometry) {
         state.notify(
           `${anchor.element} 原子已无剩余化合价，无法连接${preset.display}`,
@@ -2651,27 +2724,7 @@ export function CanvasStage() {
     const target = anchor ? anchor.point : gridPoint(point, state.doc, state.snapEnabled, false);
     const existing = findAtomAt(state.doc, target, 6);
     if (existing) {
-      // 重贴标签只改"元素/基团"身份；电荷/同位素/孤对/氢数属于用户已录入的化学语义，
-      // 必须保留，否则换一次元素就会把 O⁻、¹³C 之类的标注静默清零。
-      state.updateDoc(
-        replaceObject(state.doc, existing.id, (obj) =>
-          obj.type === 'atom'
-            ? {
-                ...obj,
-                label: {
-                  ...label,
-                  charge: existing.label.charge,
-                  isotope: existing.label.isotope,
-                  radical: existing.label.radical,
-                  lonePairs: existing.label.lonePairs,
-                  hydrogens: existing.label.hydrogens,
-                  fontSize: existing.label.fontSize
-                }
-              }
-            : obj
-        ),
-        true
-      );
+      state.updateDoc(relabelAtomDoc(state.doc, existing.id, label), true);
       state.setSelection([existing.id]);
       return;
     }
@@ -3780,6 +3833,39 @@ export function CanvasStage() {
     }
 
     if (activeTool === 'atom') {
+      const preset =
+        ATOM_PRESETS.find((item) => item.id === state.chem.atomPresetId) ?? ATOM_PRESETS[0];
+      const substituent = preset.kind === 'group' || preset.element === 'H';
+      if (substituent) {
+        // 已有端基：拖动绕母体锚点转向；单击仍保留“重贴标签”的原有行为。
+        const rotatable = rotatableGroupAt(state.doc, point, 14 / state.viewport.zoom);
+        if (rotatable) {
+          const bondLength = Math.hypot(
+            rotatable.atom.position.x - rotatable.anchor.point.x,
+            rotatable.atom.position.y - rotatable.anchor.point.y
+          );
+          state.beginTransaction();
+          beginDrag('group-angle', point, local, {
+            origin: rotatable.anchor.point,
+            chemAnchor: rotatable.anchor,
+            chemTargetId: rotatable.atom.id,
+            chemBondId: rotatable.bond.id,
+            chemLength: bondLength > 4 ? bondLength : state.chemBondLength
+          });
+          capture(event);
+          return;
+        }
+        // 从母体锚点拖出：方向由指针决定，脱离 12px 后仍保持挂接。
+        const anchor = findBondAnchor(state.doc, point, 14 / state.viewport.zoom);
+        if (anchor) {
+          beginDrag('atom-link', point, local, {
+            origin: anchor.point,
+            chemAnchor: anchor
+          });
+          capture(event);
+          return;
+        }
+      }
       addAtomAt(point);
       return;
     }
@@ -4034,10 +4120,17 @@ export function CanvasStage() {
     }
 
     if (activeTool === 'select' || (shapeToolActive && state.selection.length > 0)) {
-      const hit = hitTestDocument(state.doc, point, 6 / state.viewport.zoom);
+      const tolerance = 6 / state.viewport.zoom;
+      const rootHit = hitTestDocument(state.doc, point, tolerance);
+      // 元素单选模式下，点击具体元素只选它，便于把键直接接到这个元素上。
+      const deep = state.chem.elementPick ? hitTestDeep(state.doc, point, tolerance) : null;
+      const singleAtom = deep?.type === 'atom' ? deep : null;
+      const hit = singleAtom ?? rootHit;
       if (hit) {
         // 相连的化学键、原子、官能团视为一个整体；Ctrl/⌘ 与 Shift 都可加选/取消。
-        const connectedIds = selectConnectedObjectIds(state.doc, [hit.id]);
+        const connectedIds = singleAtom
+          ? [singleAtom.id]
+          : selectConnectedObjectIds(state.doc, [hit.id]);
         const additive = event.shiftKey || event.ctrlKey || event.metaKey;
         let ids = state.selection;
         if (additive) {
@@ -4126,6 +4219,80 @@ export function CanvasStage() {
       setPreview(null);
       capture(event);
     }
+  }
+
+  /**
+   * 官能团方向拖拽的公共更新：atom-link 只预演，group-angle 同时把端基绕锚点转到新方向。
+   * shift 保留自由角度，否则按 15° 吸附（与化学键一致）。
+   */
+  function updateChemDirectionDrag(drag: DragState, point: Vec, shift: boolean) {
+    const state = useAppStore.getState();
+    const anchor = drag.chemAnchor;
+    if (!anchor) return;
+    if (Math.hypot(point.x - drag.startPage.x, point.y - drag.startPage.y) < 5) {
+      setChainHint(null);
+      return;
+    }
+    const direction = { x: point.x - anchor.point.x, y: point.y - anchor.point.y };
+    const length =
+      drag.mode === 'group-angle'
+        ? drag.chemLength ?? state.chemBondLength
+        : state.chemBondLength * chemAnchorScale(anchor);
+    const geometry = substituentGeometry(
+      state.doc,
+      anchor,
+      direction,
+      length,
+      shift ? 0 : 15,
+      drag.mode !== 'group-angle'
+    );
+    if (!geometry) {
+      setChainHint(null);
+      return;
+    }
+    const preset =
+      ATOM_PRESETS.find((item) => item.id === state.chem.atomPresetId) ?? ATOM_PRESETS[0];
+    if (drag.mode !== 'group-angle') {
+      setChainHint({
+        start: geometry.start,
+        end: geometry.end,
+        angle: geometry.angle,
+        connection: null,
+        ghost: true,
+        label: preset.display
+      });
+      return;
+    }
+    const atomId = drag.chemTargetId;
+    const bondId = drag.chemBondId;
+    if (!atomId || !bondId) return;
+    const atom = getObject(state.doc, atomId);
+    const bond = getObject(state.doc, bondId);
+    if (!atom || atom.type !== 'atom' || !bond || bond.type !== 'bond') return;
+    const atStart =
+      Math.hypot(bond.start.x - atom.position.x, bond.start.y - atom.position.y) <
+      Math.hypot(bond.end.x - atom.position.x, bond.end.y - atom.position.y);
+    let next = replaceObject(state.doc, atomId, (obj) =>
+      obj.type === 'atom' ? { ...obj, position: geometry.end } : obj
+    );
+    next = replaceObject(next, bondId, (obj) =>
+      obj.type === 'bond'
+        ? {
+            ...obj,
+            start: atStart ? geometry.end : obj.start,
+            end: atStart ? obj.end : geometry.end
+          }
+        : obj
+    );
+    state.updateDoc(next, false);
+    setChainHint({
+      start: geometry.start,
+      end: geometry.end,
+      angle: geometry.angle,
+      connection: null,
+      ghost: true,
+      label: atom.label.group ?? preset.display
+    });
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
@@ -4238,6 +4405,37 @@ export function CanvasStage() {
         } else {
           setChainHint(null);
         }
+      } else if (activeTool === 'atom') {
+        // 官能团/H：悬停即可看到“从哪个锚点、朝哪个方向”落键，方向按 15° 吸附。
+        const preset =
+          ATOM_PRESETS.find((item) => item.id === state.chem.atomPresetId) ?? ATOM_PRESETS[0];
+        const substituent = preset.kind === 'group' || preset.element === 'H';
+        const anchor = substituent
+          ? findBondAnchor(state.doc, point, 72 / state.viewport.zoom)
+          : null;
+        if (anchor && maxNewBondOrderForAnchor(anchor) >= 1) {
+          const geometry = substituentGeometry(
+            state.doc,
+            anchor,
+            { x: point.x - anchor.point.x, y: point.y - anchor.point.y },
+            state.chemBondLength * chemAnchorScale(anchor),
+            event.shiftKey ? 0 : 15
+          );
+          if (geometry) {
+            setChainHint({
+              start: geometry.start,
+              end: geometry.end,
+              angle: geometry.angle,
+              connection: null,
+              ghost: true,
+              label: preset.display
+            });
+          } else {
+            setChainHint(null);
+          }
+        } else {
+          setChainHint(null);
+        }
       } else if (chainHint) {
         setChainHint(null);
       }
@@ -4327,6 +4525,10 @@ export function CanvasStage() {
       } else {
         useAppStore.getState().setGuideSettings({ vpX: fx, horizon: fy });
       }
+      return;
+    }
+    if (drag.mode === 'atom-link' || drag.mode === 'group-angle') {
+      updateChemDirectionDrag(drag, point, event.shiftKey);
       return;
     }
     if (drag.mode === 'erase') {
@@ -4599,21 +4801,13 @@ export function CanvasStage() {
       return true;
     }
 
-    const limits = [maxNewBondOrderForAnchor(anchor)];
-    if (limitAnchor) limits.push(maxNewBondOrderForAnchor(limitAnchor));
-    const maxOrder = Math.min(...limits);
-    if (maxOrder < 1) {
-      state.notify(`${anchor.element} 原子价层已无空余容量，无法继续成键`, 'warn');
+    const plan = resolveNewBondType(anchor, limitAnchor, requestedType);
+    if (!plan.ok) {
+      state.notify(plan.reason ?? '该原子价层已无空余容量', 'warn');
       return true;
     }
-    let bondType = requestedType;
-    if (requestedOrder > maxOrder) {
-      bondType = maxOrder >= 3 ? 'triple' : maxOrder >= 2 ? 'double' : 'single';
-      state.notify(
-        `按 ${anchor.element} 的 σ/π 价层容量，键型已调整为${BOND_TYPE_LABEL[bondType]}`,
-        'info'
-      );
-    }
+    const bondType = plan.bondType ?? requestedType;
+    if (plan.adjusted) state.notify(plan.reason ?? '键型已按价层容量调整', 'info');
 
     const bond = makeChemBond(
       layer.id,
@@ -4728,23 +4922,13 @@ export function CanvasStage() {
             state.notify('这两个原子之间已存在化学键', 'warn');
             return;
           }
-          const targetLimit = maxNewBondOrderForAnchor(directTarget);
-          const maxOrder = Math.min(anchorLimit, targetLimit);
-          if (maxOrder < 1) {
-            state.notify(
-              `${anchor.element} 或目标原子价层已无空余容量，无法连接`,
-              'warn'
-            );
+          const plan = resolveNewBondType(anchor, directTarget, state.chem.bondType);
+          if (!plan.ok) {
+            state.notify(plan.reason ?? '两端原子价层已无空余容量，无法连接', 'warn');
             return;
           }
-          let bondType = state.chem.bondType;
-          if (bondOrderForType(bondType) > maxOrder) {
-            bondType = maxOrder >= 3 ? 'triple' : maxOrder >= 2 ? 'double' : 'single';
-            state.notify(
-              `按两端原子的 σ/π 价层容量，键型已调整为${BOND_TYPE_LABEL[bondType]}`,
-              'info'
-            );
-          }
+          const bondType = plan.bondType ?? state.chem.bondType;
+          if (plan.adjusted) state.notify(plan.reason ?? '键型已按价层容量调整', 'info');
           const bond = makeChemBond(
             layer.id,
             anchor.point,
@@ -4787,22 +4971,14 @@ export function CanvasStage() {
           return;
         }
         const snapAnchor = targetConnection ? findBondAnchor(state.doc, target, 3) : null;
-        // 由两端原子的价层 σ/π 容量推导可用的最高键级，而不是按工具/环类型写死
-        const limits = [maxNewBondOrderForAnchor(anchor)];
-        if (snapAnchor) limits.push(maxNewBondOrderForAnchor(snapAnchor));
-        const maxOrder = Math.min(...limits);
-        if (maxOrder < 1) {
-          state.notify(`${anchor.element} 原子价层已无空余容量，无法继续成键`, 'warn');
+        // 两端元素的键数/键级统一走价层校验（O 两单一双、S 最多六单键等）
+        const plan = resolveNewBondType(anchor, snapAnchor, state.chem.bondType);
+        if (!plan.ok) {
+          state.notify(plan.reason ?? '该原子价层已无空余容量，无法继续成键', 'warn');
           return;
         }
-        let bondType = state.chem.bondType;
-        if (bondOrderForType(bondType) > maxOrder) {
-          bondType = maxOrder >= 3 ? 'triple' : maxOrder >= 2 ? 'double' : 'single';
-          state.notify(
-            `按 ${anchor.element} 的 σ/π 价层容量，键型已调整为${BOND_TYPE_LABEL[bondType]}`,
-            'info'
-          );
-        }
+        const bondType = plan.bondType ?? state.chem.bondType;
+        if (plan.adjusted) state.notify(plan.reason ?? '键型已按价层容量调整', 'info');
         const bond = makeChemBond(
           layer.id,
           geometry.start,
@@ -5284,6 +5460,31 @@ export function CanvasStage() {
           state.setDragPreview(null);
         }
         state.endTransaction();
+      } else if (drag.mode === 'atom-link') {
+        // 拖动才按指针方向挂接；单击保持原来的“点锚点挂接/重贴标签”。
+        const anchor = drag.chemAnchor;
+        const moved = Math.hypot(point.x - drag.startPage.x, point.y - drag.startPage.y) >= 5;
+        if (moved && anchor) {
+          addAtomAt(
+            point,
+            { x: point.x - anchor.point.x, y: point.y - anchor.point.y },
+            anchor,
+            event.shiftKey
+          );
+        } else {
+          addAtomAt(point);
+        }
+      } else if (drag.mode === 'group-angle') {
+        const moved = Math.hypot(point.x - drag.startPage.x, point.y - drag.startPage.y) >= 5;
+        if (moved) {
+          updateChemDirectionDrag(drag, point, event.shiftKey);
+        } else if (drag.chemTargetId) {
+          // 单击已有官能团 = 重贴标签；拖动过的转向已经在拖拽中写入文档。
+          const label = atomLabelFromChem(state.chem);
+          state.updateDoc(relabelAtomDoc(state.doc, drag.chemTargetId, label), true);
+          state.setSelection([drag.chemTargetId]);
+        }
+        state.endTransaction();
       } else if (drag.mode === 'create') {
         finishCreate(point, event.shiftKey, event.altKey);
       } else if (drag.mode === 'bond' || drag.mode === 'arrow') {
@@ -5520,8 +5721,31 @@ export function CanvasStage() {
       return;
     }
     const point = pagePoint(event);
-    const hit = hitTestDocument(state.doc, point, 8 / state.viewport.zoom);
+    const tolerance = 8 / state.viewport.zoom;
+    const root = hitTestDocument(state.doc, point, tolerance);
+    // 双击要命中真正被点到的子元素，而不是 hitTestDocument 提升后的连通体根节点。
+    const hit = hitTestDeep(state.doc, point, tolerance) ?? root;
     if (!hit) return;
+    // 已选中某个有机物时，双击其内部对象只缩小选区，不再顺带改键级/弹属性。
+    const selected = new Set(state.selection);
+    const insideSelection = [hit.id, ...getAncestors(state.doc, hit.id).map((item) => item.id)]
+      .some((id) => selected.has(id));
+    if (
+      insideSelection &&
+      (hit.type === 'bond' || hit.type === 'atom' || hit.type === 'group')
+    ) {
+      const label =
+        hit.type === 'bond'
+          ? '化学键'
+          : hit.type === 'atom'
+            ? hit.label.group
+              ? '官能团'
+              : '元素'
+            : '编组';
+      state.setSelection([hit.id]);
+      state.notify(`已缩小选中范围：${label}`, 'info');
+      return;
+    }
     if (hit.type === 'text') {
       state.setSelection([hit.id]);
       openTextEditorForObject(hit as TextObject);
@@ -5974,6 +6198,18 @@ export function CanvasStage() {
                       stroke="#3f6df0"
                       strokeWidth={1.4 / zoom}
                     />
+                    {chainHint.label ? (
+                      <text
+                        x={chainHint.end.x}
+                        y={chainHint.end.y - 10 / zoom}
+                        textAnchor="middle"
+                        fontSize={13 / zoom}
+                        fill="#3f6df0"
+                        fontFamily="Cambria, 'Times New Roman', serif"
+                      >
+                        {chainHint.label}
+                      </text>
+                    ) : null}
                   </>
                 ) : null}
                 <g

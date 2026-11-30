@@ -1037,6 +1037,7 @@ export const useAppStore = create<AppState>((set, get) => {
       element: 'C',
       atomPresetId: 'C',
       atomCategory: 'element',
+      elementPick: false,
       ringTemplateId: 'benzene',
       ringScale: 1,
       benzeneStyle: prefs.chemBenzeneStyle,

@@ -6,7 +6,10 @@ import {
   bondAnchorScale,
   findBondAnchor,
   nextChainBond,
-  prevBondOrderType
+  prevBondOrderType,
+  resolveNewBondType,
+  snapChemDirection,
+  substituentGeometry
 } from '../src/core/chemistry/chain';
 import { cleanupStructure } from '../src/core/chemistry/cleanup';
 import {
@@ -69,6 +72,8 @@ import { serializeDocument } from '../src/core/io/serialize';
 import { documentToSvgString } from '../src/core/io/svg';
 import {
   getObjectBounds,
+  hitTestDeep,
+  hitTestDocument,
   hitTestObject,
   rotateObject,
   scaleDocumentObjects,
@@ -78,6 +83,7 @@ import {
 } from '../src/core/scene';
 import { useAppStore } from '../src/store/useAppStore';
 import type {
+  BondType,
   EditorSnapshot,
   GroupObject,
   ImageObject,
@@ -2618,4 +2624,138 @@ test('选区会话：✕ 回滚框选后的缩放/旋转与历史，✓ 保留�
     future: [],
     pendingSnapshot: null
   });
+});
+
+test('官能团方向：指针方向按 15° 吸附，Shift 保留自由角度', () => {
+  const snapped = snapChemDirection({ x: 30, y: 11 });
+  const snappedAngle = (Math.atan2(snapped.y, snapped.x) * 180) / Math.PI;
+  assert.ok(Math.abs(snappedAngle - 15) < 0.001, `应吸附到 15°，实际 ${snappedAngle}`);
+  const free = snapChemDirection({ x: 30, y: 11 }, 0);
+  const freeAngle = (Math.atan2(free.y, free.x) * 180) / Math.PI;
+  assert.ok(Math.abs(freeAngle - 20.14) < 0.05, `Shift 应保留指针角度，实际 ${freeAngle}`);
+
+  const layerId = 'layer';
+  const doc = docOf([
+    createBondObject(layerId, DEFAULT_STYLE, { x: 100, y: 200 }, { x: 140, y: 200 }, 'single')
+  ]);
+  const anchor = findBondAnchor(doc, { x: 140, y: 200 }, 3);
+  assert.ok(anchor);
+  if (!anchor) return;
+  const geometry = substituentGeometry(doc, anchor, { x: 30, y: 11 }, 40);
+  assert.ok(geometry);
+  if (!geometry) return;
+  assert.deepEqual(geometry.start, { x: 140, y: 200 });
+  assert.ok(Math.abs(geometry.angle - 15) < 0.001);
+  assert.ok(geometry.end.x > anchor.point.x && geometry.end.y > anchor.point.y);
+  const upper = substituentGeometry(doc, anchor, { x: 30, y: -11 }, 40);
+  assert.ok(upper && Math.abs(upper.angle + 15) < 0.001, '反方向同样应吸附到 -15°');
+
+  // 已接满的母体不能再挂新端基，但调整已有端基方向只改几何，不受剩余价影响。
+  const saturatedDoc = docOf([
+    createBondObject(layerId, DEFAULT_STYLE, { x: 140, y: 200 }, { x: 100, y: 200 }, 'single'),
+    createBondObject(layerId, DEFAULT_STYLE, { x: 140, y: 200 }, { x: 180, y: 200 }, 'single'),
+    createBondObject(layerId, DEFAULT_STYLE, { x: 140, y: 200 }, { x: 140, y: 160 }, 'single'),
+    createBondObject(layerId, DEFAULT_STYLE, { x: 140, y: 200 }, { x: 140, y: 240 }, 'single')
+  ]);
+  const saturated = findBondAnchor(saturatedDoc, { x: 140, y: 200 }, 3);
+  assert.ok(saturated);
+  if (saturated) {
+    assert.equal(substituentGeometry(saturatedDoc, saturated, { x: 40, y: 0 }, 40), null);
+    assert.ok(substituentGeometry(saturatedDoc, saturated, { x: 40, y: 0 }, 40, 15, false));
+  }
+});
+
+test('元素成键校验：O 两单一双、S 最多六单键，官能团标签不再接新键', () => {
+  const layerId = 'layer';
+  const anchorAt = (element: string, bondTypes: BondType[], group: string | null = null) => {
+    const origin = { x: 200, y: 200 };
+    const objects: SceneObject[] = [
+      createAtomObject(layerId, DEFAULT_STYLE, origin, {
+        ...emptyAtomLabel(element),
+        group
+      })
+    ];
+    bondTypes.forEach((type, index) => {
+      objects.push(
+        createBondObject(
+          layerId,
+          DEFAULT_STYLE,
+          origin,
+          { x: 200 + 40 * Math.cos((index * Math.PI) / 3), y: 200 + 40 * Math.sin((index * Math.PI) / 3) },
+          type
+        )
+      );
+    });
+    return findBondAnchor(docOf(objects), origin, 3);
+  };
+
+  const oxygen = anchorAt('O', []);
+  assert.ok(oxygen);
+  if (oxygen) {
+    assert.equal(resolveNewBondType(oxygen, null, 'double').bondType, 'double');
+    assert.equal(resolveNewBondType(oxygen, null, 'triple').bondType, 'double');
+  }
+  const oxygenSingle = anchorAt('O', ['single']);
+  assert.ok(oxygenSingle);
+  if (oxygenSingle) {
+    assert.equal(resolveNewBondType(oxygenSingle, null, 'single').bondType, 'single');
+    const upgraded = resolveNewBondType(oxygenSingle, null, 'double');
+    assert.equal(upgraded.bondType, 'single', '已接一个单键的 O 不能再直接接双键');
+    assert.equal(upgraded.adjusted, true);
+  }
+  const oxygenDouble = anchorAt('O', ['double']);
+  assert.ok(oxygenDouble);
+  if (oxygenDouble) {
+    assert.equal(resolveNewBondType(oxygenDouble, null, 'single').ok, false);
+  }
+  const sulfurFive = anchorAt('S', Array(5).fill('single'));
+  assert.ok(sulfurFive);
+  if (sulfurFive) {
+    assert.equal(resolveNewBondType(sulfurFive, null, 'single').ok, true, 'S 可接第六个单键');
+  }
+  const sulfurSix = anchorAt('S', Array(6).fill('single'));
+  assert.ok(sulfurSix);
+  if (sulfurSix) {
+    assert.equal(resolveNewBondType(sulfurSix, null, 'single').ok, false, 'S 六个单键后应饱和');
+  }
+  const groupLabel = anchorAt('O', ['single'], 'OH');
+  assert.ok(groupLabel);
+  if (groupLabel) {
+    assert.equal(resolveNewBondType(groupLabel, null, 'single').ok, false, '官能团标签是终基');
+  }
+});
+
+test('深层命中：连通体内双击命中真实键/元素，而不是整组根节点', () => {
+  const layerId = 'layer';
+  const bond = createBondObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 100, y: 200 },
+    { x: 200, y: 200 },
+    'single'
+  );
+  const oxygen = createAtomObject(
+    layerId,
+    DEFAULT_STYLE,
+    { x: 200, y: 200 },
+    emptyAtomLabel('O')
+  );
+  const group = createGroupObject(
+    layerId,
+    '有机物',
+    { x: 90, y: 190, width: 130, height: 30 },
+    [bond.id, oxygen.id]
+  );
+  const doc = docOf([
+    group,
+    { ...bond, parentId: group.id },
+    { ...oxygen, parentId: group.id }
+  ]);
+
+  const root = hitTestDocument(doc, { x: 120, y: 200 }, 2);
+  assert.equal(root?.id, group.id, '单击仍应提升为整个连通体');
+  const deepBond = hitTestDeep(doc, { x: 120, y: 200 }, 2);
+  assert.equal(deepBond?.id, bond.id, '双击应命中键本身');
+  const deepAtom = hitTestDeep(doc, { x: 200, y: 200 }, 2);
+  assert.equal(deepAtom?.id, oxygen.id, '双击应命中元素本身');
 });

@@ -438,6 +438,80 @@ export function hitTestObject(
   }
 }
 
+/** 编组自身的命中：稠环多环心 / 环骨架内部；普通编组由子对象决定。 */
+function groupHitTest(
+  doc: VDrawDocument,
+  obj: SceneObject,
+  point: Vec,
+  tolerance: number
+): boolean {
+  if (obj.type !== 'group') return false;
+  if (obj.ringFrame && obj.ringCenters && obj.ringCenters.length > 0) {
+    // 稠环外层把多个环心收在同一个编组里，点任一环内部都选整个稠环体系。
+    return obj.ringCenters.some(
+      (center) =>
+        Math.hypot(point.x - center.x, point.y - center.y) <=
+        32 * (obj.ringScale ?? 1) + tolerance
+    );
+  }
+  if (obj.ringStyle || obj.ringFrame) {
+    // 与渲染共用同一份环骨架几何，避免命中区域和内圈错位；
+    // 任意闭合环（吡啶/环己烷/呋喃等）都允许通过点击内部选中整个环。
+    const geometry = ringGeometry(
+      allObjects(doc).filter(
+        (item): item is BondObject => item.type === 'bond' && item.parentId === obj.id
+      )
+    );
+    return (
+      Boolean(geometry?.closed) &&
+      Math.hypot(point.x - (geometry?.center.x ?? 0), point.y - (geometry?.center.y ?? 0)) <=
+        (geometry?.vertexRadius ?? 0) * 0.96
+    );
+  }
+  return false;
+}
+
+/**
+ * 深层命中：优先返回编组内真正被点到的子对象（键 / 元素 / 官能团），
+ * 只有点在环内部空白时才落到编组本身。双击缩小选区依赖这一口径。
+ */
+function hitTestDeepObject(
+  doc: VDrawDocument,
+  obj: SceneObject,
+  point: Vec,
+  tolerance: number
+): SceneObject | null {
+  if (!obj.visible || obj.locked) return null;
+  if (obj.type === 'group') {
+    const children = allObjects(doc)
+      .filter((child) => child.parentId === obj.id)
+      .reverse();
+    for (const child of children) {
+      const hit = hitTestDeepObject(doc, child, point, tolerance);
+      if (hit) return hit;
+    }
+    return groupHitTest(doc, obj, point, tolerance) ? obj : null;
+  }
+  return hitTestObject(obj, point, tolerance) ? obj : null;
+}
+
+/** 深度命中入口：与 hitTestDocument 的顶层口径并列，供双击钻取使用。 */
+export function hitTestDeep(
+  doc: VDrawDocument,
+  point: Vec,
+  tolerance: number
+): SceneObject | null {
+  for (let l = doc.layers.length - 1; l >= 0; l -= 1) {
+    const layer = doc.layers[l];
+    if (!layer.visible || layer.locked) continue;
+    for (let i = layer.objects.length - 1; i >= 0; i -= 1) {
+      const hit = hitTestDeepObject(doc, layer.objects[i], point, tolerance);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
 export function hitTestDocument(
   doc: VDrawDocument,
   point: Vec,
@@ -449,34 +523,9 @@ export function hitTestDocument(
     for (let i = layer.objects.length - 1; i >= 0; i -= 1) {
       const obj = layer.objects[i];
       if (!obj.visible || obj.locked) continue;
-      let hit = false;
-      if (obj.type === 'group') {
-        if (obj.ringFrame && obj.ringCenters && obj.ringCenters.length > 0) {
-          // 稠环外层把多个环心收在同一个编组里，点任一环内部都选整个稠环体系。
-          hit = obj.ringCenters.some(
-            (center) =>
-              Math.hypot(point.x - center.x, point.y - center.y) <=
-              32 * (obj.ringScale ?? 1) + tolerance
-          );
-        } else if (obj.ringStyle || obj.ringFrame) {
-          // 与渲染共用同一份环骨架几何，避免命中区域和内圈错位；
-          // 任意闭合环（吡啶/环己烷/呋喃等）都允许通过点击内部选中整个环。
-          const geometry = ringGeometry(
-            layer.objects.filter(
-              (item): item is BondObject => item.type === 'bond' && item.parentId === obj.id
-            )
-          );
-          hit =
-            Boolean(geometry?.closed) &&
-            Math.hypot(
-              point.x - (geometry?.center.x ?? 0),
-              point.y - (geometry?.center.y ?? 0)
-            ) <=
-              (geometry?.vertexRadius ?? 0) * 0.96;
-        }
-      } else {
-        hit = hitTestObject(obj, point, tolerance);
-      }
+      const hit = obj.type === 'group'
+        ? groupHitTest(doc, obj, point, tolerance)
+        : hitTestObject(obj, point, tolerance);
       if (hit) {
         const rootId = topLevelId(doc, obj.id);
         return getObject(doc, rootId);

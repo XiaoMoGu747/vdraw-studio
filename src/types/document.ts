@@ -454,6 +454,8 @@ export interface ChemToolState {
   atomPresetId: string;
   /** 原子子工具分类：元素 / 官能团 */
   atomCategory: 'element' | 'group';
+  /** 元素单选：点击单个元素时只选中它，而不是整个连通体（化学键可直接接到该元素）。 */
+  elementPick: boolean;
   ringTemplateId: string;
   /** 新环缩放（0.5–2），1 为标准 40px 键长。 */
   ringScale: number;

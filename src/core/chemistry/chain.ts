@@ -11,6 +11,7 @@ import { distance, normalize, sub } from '../geometry';
 import { allObjects, distanceToSegment, getLayerOfObject, getObject, getObjectBounds } from '../scene';
 import { groupRingBonds, ringGeometry } from './ring-geometry';
 import { ATOM_FONT_SIZE } from './labels';
+import { BOND_TYPE_LABEL } from './presets';
 import { maxValenceFor } from './valence';
 import {
   bondingState,
@@ -167,7 +168,11 @@ export function findBondAnchor(doc: VDrawDocument, point: Vec, tolerance = 7): B
   const aromatic = Boolean(group?.ringStyle) && ringBonds.length >= 2;
 
   const element = atom?.label.element ?? 'C';
-  const capacity = maxValenceFor(element, atom?.label.charge ?? 0) ?? 4;
+  // 官能团标签是终基：它与母体的键已由 label.group 表达，标签本身不再接受新键。
+  // 普通元素（O 可连两个单键或一个双键、S 最多六个单键）仍按元素价态推导。
+  const capacity = atom?.label.group
+    ? 0
+    : maxValenceFor(element, atom?.label.charge ?? 0) ?? 4;
   const hydrogens = atom?.label.hydrogens ?? 0;
   const lonePairs = atom?.label.lonePairs ?? 0;
   const state = bondingState(bonds, hydrogens, lonePairs, aromatic, ringIds);
@@ -230,6 +235,117 @@ export function bondOrderForType(type: BondType): number {
   if (type === 'triple') return 3;
   if (type === 'aromatic') return 1.5;
   return 1;
+}
+
+/**
+ * 把任意方向吸附到 15° 网格（按住 Shift 时 stepDeg 传 0 保留自由方向）。
+ * 与画布上化学键拖拽的角度吸附口径一致，官能团因此可以朝各方向连接。
+ */
+export function snapChemDirection(direction: Vec, stepDeg = 15): Vec {
+  const length = Math.hypot(direction.x, direction.y);
+  if (length < 0.001) return { x: 1, y: 0 };
+  if (stepDeg <= 0) return normalize(direction);
+  const step = stepDeg * DEG;
+  const angle = Math.round(Math.atan2(direction.y, direction.x) / step) * step;
+  return { x: Math.cos(angle), y: Math.sin(angle) };
+}
+
+/** 环上取代基的落点不能进入环内；与键绘制共用同一判定。 */
+export function outsideRingPoint(doc: VDrawDocument, anchor: BondAnchor, point: Vec): Vec {
+  if (!anchor.onRing || !anchor.group) return point;
+  const group = getObject(doc, anchor.group.id);
+  if (!group || group.type !== 'group') return point;
+  const ringBonds = group.childIds
+    .map((id) => getObject(doc, id))
+    .filter((obj): obj is BondObject => Boolean(obj && obj.type === 'bond'));
+  const geometry = ringGeometry(ringBonds);
+  if (
+    !geometry?.closed ||
+    Math.hypot(point.x - geometry.center.x, point.y - geometry.center.y) >=
+      geometry.vertexRadius - 2
+  ) {
+    return point;
+  }
+  const length = Math.hypot(point.x - anchor.point.x, point.y - anchor.point.y);
+  const radial = Math.hypot(anchor.point.x - geometry.center.x, anchor.point.y - geometry.center.y);
+  const outward =
+    radial > 0.001
+      ? {
+          x: (anchor.point.x - geometry.center.x) / radial,
+          y: (anchor.point.y - geometry.center.y) / radial
+        }
+      : { x: 1, y: 0 };
+  return {
+    x: anchor.point.x + outward.x * length,
+    y: anchor.point.y + outward.y * length
+  };
+}
+
+/**
+ * 官能团/H 的方向化挂接：指针方向优先，按 15° 吸附并避开环内空间。
+ * 与 nextChainBond 的锯齿链推导分开，端基不需要跟随前一段键角。
+ */
+export function substituentGeometry(
+  doc: VDrawDocument,
+  anchor: BondAnchor,
+  preferred: Vec,
+  length = STANDARD_BOND_LENGTH,
+  stepDeg = 15,
+  /** 调整已有端基方向时只改几何，不再要求母体还有空余价。 */
+  requireFree = true
+): ChainBondGeometry | null {
+  if (requireFree && anchor.free <= 0) return null;
+  const direction = snapChemDirection(preferred, stepDeg);
+  const end = outsideRingPoint(doc, anchor, {
+    x: anchor.point.x + direction.x * length,
+    y: anchor.point.y + direction.y * length
+  });
+  const actual = sub(end, anchor.point);
+  const actualLength = Math.hypot(actual.x, actual.y);
+  return {
+    start: anchor.point,
+    end,
+    angle: (Math.atan2(actual.y, actual.x) / DEG),
+    length: actualLength
+  };
+}
+
+export interface NewBondTypePlan {
+  ok: boolean;
+  bondType?: BondType;
+  adjusted?: boolean;
+  reason?: string;
+}
+
+/**
+ * 两端元素共同决定新键可用键级：O 两个单键或一个双键、S 最多六个单键，
+ * 都由 maxValenceFor + σ/π 占用推导；超价时拒绝，键级过高时降级而不是静默生成。
+ */
+export function resolveNewBondType(
+  start: BondAnchor | null,
+  end: BondAnchor | null,
+  requestedType: BondType
+): NewBondTypePlan {
+  const limits: { anchor: BondAnchor; max: number }[] = [];
+  if (start) limits.push({ anchor: start, max: maxNewBondOrderForAnchor(start) });
+  if (end && end !== start) limits.push({ anchor: end, max: maxNewBondOrderForAnchor(end) });
+  if (limits.length === 0) return { ok: true, bondType: requestedType };
+  const limiting = limits.reduce((best, item) => (item.max < best.max ? item : best));
+  if (limiting.max < 1) {
+    return {
+      ok: false,
+      reason: `${limiting.anchor.element} 原子价层已无空余容量，无法继续成键`
+    };
+  }
+  const requestedOrder = bondOrderForType(requestedType);
+  if (requestedOrder <= limiting.max) return { ok: true, bondType: requestedType };
+  const bondType = limiting.max >= 3 ? 'triple' : limiting.max >= 2 ? 'double' : 'single';
+  return {
+    ok: true,
+    bondType,
+    adjusted: true,
+    reason: `按 ${limiting.anchor.element} 的 σ/π 价层容量，键型已调整为${BOND_TYPE_LABEL[bondType]}`
+  };
 }
 
 /**
